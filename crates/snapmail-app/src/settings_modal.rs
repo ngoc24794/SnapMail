@@ -629,7 +629,7 @@ fn render_left_nav(ui: &mut Ui, state: &mut SettingsModalState, ctx: &SettingsRe
                 .justify_between()
                 .px(XS)
                 .children(|ui| {
-                    ui.text("SnapMail v0.9.4")
+                    ui.text("SnapMail v0.1.0")
                         .text_size(MONO_SM)
                         .text_color(t.on_surface_muted);
                     ui.container(
@@ -695,7 +695,7 @@ fn render_glass_pill_button(
     let ((), resp) = ui
         .container(
             Style::row()
-                .h(32.0)
+                .h(34.0)
                 .bg(t.glass_pill)
                 .border(1.0, t.glass_border)
                 .rounded(RADIUS_LG)
@@ -731,10 +731,10 @@ fn render_indigo_cta_button(
     let ((), resp) = ui
         .container(
             Style::row()
-                .h(32.0)
+                .h(34.0)
                 .bg(t.compose_btn_bg)
                 .rounded(RADIUS_LG)
-                .px(LG)
+                .px(MD)
                 .gap(XS)
                 .items_center(),
         )
@@ -1425,9 +1425,9 @@ fn render_rules_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &SettingsR
 
         ui.row().items_center().gap(SM).children(|ui| {
             let run_label = if is_vi {
-                "Chạy quy tắc ngay"
+                "Chạy trên Inbox"
             } else {
-                "Run Rules on Inbox Now"
+                "Run on Inbox"
             };
             if render_glass_pill_button(ui, t, run_label, Some(IconName::Play), false) {
                 ctx.worker

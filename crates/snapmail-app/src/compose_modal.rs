@@ -319,18 +319,17 @@ pub fn render_compose_modal(
                         let icons = soft_icons();
                         ui.container(
                             Style::row()
-                                .size(28.0, 28.0)
-                                .rounded(RADIUS_MD)
-                                .bg(t.primary_tint)
-                                .border(1.0, t.glass_border)
+                                .size(26.0, 26.0)
+                                .rounded(8.0)
+                                .bg(t.compose_btn_bg)
                                 .items_center()
                                 .justify_center(),
                         )
                         .children(|ui| {
                             if let Some(bmp) = icons.compose_plus.as_ref().or(icons.sent.as_ref()) {
-                                ui.image(bmp).size(20.0, 20.0).alt("Compose");
+                                ui.image(bmp).size(18.0, 18.0).alt("Compose");
                             } else {
-                                ui.icon(IconName::Send).size(14).text_color(t.primary);
+                                ui.icon(IconName::Send).size(14).text_color(t.on_primary);
                             }
                         });
 
@@ -409,9 +408,9 @@ pub fn render_compose_modal(
 
                 // Main content stack
                 let error_h = if has_error { 44.0 } else { 0.0 };
-                let fields_card_h = 84.0
-                    + if show_cc_row { 40.0 } else { 0.0 }
-                    + if show_bcc_row { 40.0 } else { 0.0 };
+                let fields_card_h = 78.0
+                    + if show_cc_row { 39.0 } else { 0.0 }
+                    + if show_bcc_row { 39.0 } else { 0.0 };
                 let att_strip_h = if state.attachments.is_empty() {
                     0.0
                 } else {
@@ -456,6 +455,7 @@ pub fn render_compose_modal(
                     ui.container(
                         Style::column()
                             .w_fill()
+                            .h(fields_card_h)
                             .bg(t.modal_card_bg)
                             .border(1.0, t.glass_border_subtle)
                             .rounded(RADIUS_LG)
@@ -466,9 +466,8 @@ pub fn render_compose_modal(
                         ui.container(
                             Style::row()
                                 .w_fill()
-                                .min_h(40.0)
+                                .h(38.0)
                                 .px(MD)
-                                .py(XS)
                                 .items_center()
                                 .justify_between()
                                 .gap(SM),
@@ -508,9 +507,8 @@ pub fn render_compose_modal(
                             ui.container(
                                 Style::row()
                                     .w_fill()
-                                    .min_h(38.0)
+                                    .h(38.0)
                                     .px(MD)
-                                    .py(XS)
                                     .items_center()
                                     .gap(MD),
                             )
@@ -528,9 +526,8 @@ pub fn render_compose_modal(
                             ui.container(
                                 Style::row()
                                     .w_fill()
-                                    .min_h(38.0)
+                                    .h(38.0)
                                     .px(MD)
-                                    .py(XS)
                                     .items_center()
                                     .gap(MD),
                             )
@@ -549,9 +546,8 @@ pub fn render_compose_modal(
                         ui.container(
                             Style::row()
                                 .w_fill()
-                                .min_h(40.0)
+                                .h(38.0)
                                 .px(MD)
-                                .py(XS)
                                 .items_center()
                                 .gap(MD),
                         )
@@ -767,7 +763,7 @@ pub fn render_compose_modal(
                                 Style::row()
                                     .bg(send_bg)
                                     .rounded(RADIUS_LG)
-                                    .px(MD)
+                                    .px(14.0)
                                     .py(7.0)
                                     .gap(8.0)
                                     .items_center(),
