@@ -226,8 +226,10 @@ pub struct SnapMailApp {
     collapsed_threads: HashSet<String>,
     show_quoted_history: bool,
     show_new_folder_input: bool,
+    focus_new_folder_input: bool,
     new_folder_name: String,
     show_new_label_input: bool,
+    focus_new_label_input: bool,
     new_label_name: String,
     new_label_color_idx: usize,
     pending_pick_target: Option<PickFilesTarget>,
@@ -280,8 +282,10 @@ impl SnapMailApp {
             collapsed_threads: HashSet::new(),
             show_quoted_history: false,
             show_new_folder_input: false,
+            focus_new_folder_input: false,
             new_folder_name: String::new(),
             show_new_label_input: false,
+            focus_new_label_input: false,
             new_label_name: String::new(),
             new_label_color_idx: 0,
             pending_pick_target: None,
@@ -1241,7 +1245,7 @@ impl SnapMailApp {
                 .w_fill()
                 .scrollbar(Scrollbar::Hover)
                 .children(|ui| {
-                    ui.container(Style::column().w_fill().gap(2.0)).children(|ui| {
+                    ui.container(Style::column().w_fill().px(6.0).py(4.0).gap(2.0)).children(|ui| {
                         let system_items: Vec<(NavTarget, IconName, &str, Option<usize>)> = vec![
                             (
                                 NavTarget::Folder(FOLDER_INBOX.to_string()),
@@ -1322,6 +1326,11 @@ impl SnapMailApp {
                             {
                                 self.show_new_folder_input = !self.show_new_folder_input;
                                 self.new_folder_name.clear();
+                                if self.show_new_folder_input {
+                                    self.focus_new_folder_input = true;
+                                    self.show_new_label_input = false;
+                                    self.focus_new_label_input = false;
+                                }
                             }
                         });
 
@@ -1337,12 +1346,20 @@ impl SnapMailApp {
                                     .w_fill()
                                     .placeholder(ph)
                                     .response();
+                                if self.focus_new_folder_input {
+                                    ui.focus(&resp);
+                                    self.focus_new_folder_input = false;
+                                }
                                 let ok_tip = match self.lang {
                                     Lang::En => "Create folder",
                                     Lang::Vi => "Tạo thư mục",
                                 };
+                                let cancelled = resp.focused() && ui.take_key(Key::Escape);
                                 let submitted = resp.focused() && ui.take_key(Key::Enter);
-                                if submitted
+                                if cancelled {
+                                    self.show_new_folder_input = false;
+                                    self.new_folder_name.clear();
+                                } else if submitted
                                     || ui
                                         .button("")
                                         .icon(IconName::Check)
@@ -1410,6 +1427,11 @@ impl SnapMailApp {
                             {
                                 self.show_new_label_input = !self.show_new_label_input;
                                 self.new_label_name.clear();
+                                if self.show_new_label_input {
+                                    self.focus_new_label_input = true;
+                                    self.show_new_folder_input = false;
+                                    self.focus_new_folder_input = false;
+                                }
                             }
                         });
 
@@ -1425,12 +1447,20 @@ impl SnapMailApp {
                                     .w_fill()
                                     .placeholder(ph)
                                     .response();
+                                if self.focus_new_label_input {
+                                    ui.focus(&resp);
+                                    self.focus_new_label_input = false;
+                                }
                                 let ok_tip = match self.lang {
                                     Lang::En => "Create label",
                                     Lang::Vi => "Tạo nhãn",
                                 };
+                                let cancelled = resp.focused() && ui.take_key(Key::Escape);
                                 let submitted = resp.focused() && ui.take_key(Key::Enter);
-                                if submitted
+                                if cancelled {
+                                    self.show_new_label_input = false;
+                                    self.new_label_name.clear();
+                                } else if submitted
                                     || ui
                                         .button("")
                                         .icon(IconName::Check)

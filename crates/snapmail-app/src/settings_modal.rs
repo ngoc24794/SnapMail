@@ -463,12 +463,21 @@ pub fn render_settings_modal(
                 .h(640.0)
                 .bg(t.surface)
                 .border(1.0, t.outline_strong)
-                .rounded(RADIUS_MD),
+                .rounded(RADIUS_MD)
+                .p(1.0)
+                .overflow_hidden(),
         )
         .children(|ui| {
             render_left_nav(ui, state, ctx);
             ui.container(Style::column().w(1.0).h_fill().bg(t.outline));
-            ui.container(Style::column().w_fill().h_fill().bg(t.surface))
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .h_fill()
+                    .bg(t.surface)
+                    .rounded_r(RADIUS_MD - 1.0)
+                    .overflow_hidden(),
+            )
                 .children(|ui| match state.active_tab {
                     SettingsTab::Accounts => {
                         ui.key("settings_tab_accounts", |ui| render_accounts_tab(ui, state, ctx));
@@ -498,6 +507,7 @@ fn render_left_nav(ui: &mut Ui, state: &mut SettingsModalState, ctx: &SettingsRe
             .w(200.0)
             .h_fill()
             .bg(t.surface_sidebar)
+            .rounded_l(RADIUS_MD - 1.0)
             .p(LG)
             .justify_between(),
     )
