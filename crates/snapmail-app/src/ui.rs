@@ -10,15 +10,18 @@ use cpui::{
     Waker,
 };
 use snapmail_core::{
-    AppCommand, AppEvent, Draft, Folder, Label, MessageDetail, MessageFilter, MessageHeader,
-    OutgoingAttachment, OutgoingMessage, FOLDER_ARCHIVE, FOLDER_DRAFTS, FOLDER_INBOX, FOLDER_SENT,
-    FOLDER_TRASH,
+    AppCommand, AppEvent, Draft, Folder, Label, MailRule, MessageDetail, MessageFilter,
+    MessageHeader, OutgoingAttachment, OutgoingMessage, FOLDER_ARCHIVE, FOLDER_DRAFTS,
+    FOLDER_INBOX, FOLDER_SENT, FOLDER_TRASH,
 };
 use snapmail_mime::{clean_snippet_text, RichBlock, RichParagraph, RichSpan, RichTable};
 
 use crate::compose_modal::{
     format_attachment_size, load_outgoing_attachments, render_compose_modal,
     spawn_pick_files_dialog, spawn_save_file_dialog, ComposeModalAction, ComposeModalState,
+};
+use crate::settings_modal::{
+    render_settings_modal, SettingsModalState, SettingsRenderCtx, SettingsTab,
 };
 use crate::theme::{
     parse_hex_color, Theme, BODY_MD, BODY_SM, HEADLINE_LG, LABEL_MD, LABEL_PALETTE, LABEL_SM, LG,
@@ -234,6 +237,8 @@ pub struct SnapMailApp {
     pending_toasts: Vec<String>,
     pub(crate) pending_open_settings: Option<u8>,
     pub(crate) pending_rule_for_sender: Option<String>,
+    rules: Vec<MailRule>,
+    settings_modal: SettingsModalState,
 }
 
 impl SnapMailApp {
@@ -286,6 +291,8 @@ impl SnapMailApp {
             pending_toasts: Vec::new(),
             pending_open_settings: None,
             pending_rule_for_sender: None,
+            rules: Vec::new(),
+            settings_modal: SettingsModalState::new(),
         }
     }
 
@@ -688,14 +695,30 @@ impl SnapMailApp {
                     AppEvent::LabelsLoaded(labels) => {
                         self.labels = labels;
                     }
-                    AppEvent::AccountSettingsLoaded(settings)
-                    | AppEvent::AccountSettingsSaved(settings) => {
+                    AppEvent::AccountSettingsLoaded(settings) => {
                         if !settings.id.is_empty() {
-                            self.account_id = settings.id;
+                            self.account_id = settings.id.clone();
                         }
                         if !settings.email.is_empty() {
-                            self.account_email = settings.email;
+                            self.account_email = settings.email.clone();
                         }
+                        self.settings_modal.on_account_settings_loaded(settings);
+                    }
+                    AppEvent::AccountSettingsSaved(settings) => {
+                        if !settings.id.is_empty() {
+                            self.account_id = settings.id.clone();
+                        }
+                        if !settings.email.is_empty() {
+                            self.account_email = settings.email.clone();
+                        }
+                        self.settings_modal.on_account_settings_saved(settings);
+                    }
+                    AppEvent::ConnectionTestFinished(res) => {
+                        self.settings_modal.on_connection_test_finished(res);
+                    }
+                    AppEvent::RulesLoaded(rules) => {
+                        self.rules = rules;
+                        self.settings_modal.on_rules_loaded(&self.rules);
                     }
                     AppEvent::DraftsLoaded(list) => {
                         self.drafts.clear();
@@ -772,9 +795,14 @@ impl SnapMailApp {
                         self.pending_toasts.push(msg);
                     }
                     AppEvent::RulesRunFinished {
-                        folder: _,
+                        folder,
                         modified_count,
                     } => {
+                        self.settings_modal
+                            .on_rules_run_finished(&folder, modified_count);
+                        self.send_cmd(AppCommand::LoadMessages);
+                        self.send_cmd(AppCommand::LoadFolders);
+                        self.send_cmd(AppCommand::LoadLabels);
                         let msg = match self.lang {
                             Lang::En => format!("Rules applied to {modified_count} messages"),
                             Lang::Vi => format!("Đã áp dụng quy tắc cho {modified_count} thư"),
@@ -800,11 +828,13 @@ impl SnapMailApp {
                         self.is_sending = false;
                         self.status_error = Some(msg.clone());
                         self.composer_status = Some((true, msg.clone()));
+                        if self.settings_modal.is_open {
+                            self.settings_modal.on_error(&msg);
+                        }
                         if let Some(ref mut modal) = self.compose_modal {
                             modal.status = Some((true, msg));
                         }
                     }
-                    _ => {}
                 },
                 WorkerEvent::MessageLoaded(payload) => {
                     let msg_id = payload.detail.header.id.clone();
@@ -3315,7 +3345,39 @@ impl App for SnapMailApp {
         });
 
         self.handle_compose_modal(ui);
-        // SETTINGS_MODAL_HOOK
+
+        if let Some(sender) = self.pending_rule_for_sender.take() {
+            self.pending_open_settings = None;
+            self.settings_modal.open_new_rule_for_sender(&sender);
+            self.send_cmd(AppCommand::LoadRules);
+            self.send_cmd(AppCommand::LoadFolders);
+            self.send_cmd(AppCommand::LoadLabels);
+        } else if let Some(tab_idx) = self.pending_open_settings.take() {
+            let tab = match tab_idx {
+                0 => SettingsTab::Accounts,
+                1 => SettingsTab::MailRules,
+                2 => SettingsTab::FoldersLabels,
+                _ => SettingsTab::General,
+            };
+            self.settings_modal.open(tab);
+            self.send_cmd(AppCommand::LoadAccountSettings);
+            self.send_cmd(AppCommand::LoadRules);
+        }
+
+        if let Some(ref worker) = self.worker {
+            render_settings_modal(
+                ui,
+                &mut self.settings_modal,
+                &SettingsRenderCtx {
+                    theme: &self.theme,
+                    is_vi: self.lang == Lang::Vi,
+                    folders: &self.folders,
+                    labels: &self.labels,
+                    rules: &self.rules,
+                    worker,
+                },
+            );
+        }
     }
 }
 
