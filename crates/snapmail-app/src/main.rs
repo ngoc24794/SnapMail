@@ -1,3 +1,4 @@
+mod compose_modal;
 mod theme;
 mod threading;
 mod ui;

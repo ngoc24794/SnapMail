@@ -1,15 +1,29 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::mpsc::Receiver;
 
 use chrono::{DateTime, Local};
-use cpui::{App, AppControl, Bitmap, Color, IconName, Key, Scrollbar, Shortcut, Style, Ui};
-use snapmail_core::{AppCommand, AppEvent, Draft, MessageDetail, MessageHeader, OutgoingMessage};
+use cpui::{
+    Align, App, AppControl, Bitmap, Color, IconName, Key, Scrollbar, Shortcut, Side, Style, Ui,
+    Waker,
+};
+use snapmail_core::{
+    AppCommand, AppEvent, Draft, Folder, Label, MessageDetail, MessageFilter, MessageHeader,
+    OutgoingAttachment, OutgoingMessage, FOLDER_ARCHIVE, FOLDER_DRAFTS, FOLDER_INBOX, FOLDER_SENT,
+    FOLDER_TRASH,
+};
 use snapmail_mime::{clean_snippet_text, RichBlock, RichParagraph, RichSpan, RichTable};
 
+use crate::compose_modal::{
+    format_attachment_size, load_outgoing_attachments, render_compose_modal,
+    spawn_pick_files_dialog, spawn_save_file_dialog, ComposeModalAction, ComposeModalState,
+};
 use crate::theme::{
-    Theme, BODY_MD, BODY_SM, HEADLINE_LG, LABEL_MD, LABEL_SM, LG, LIST_PANE_WIDTH, MD,
-    MONO_SM, RADIUS_DEFAULT, RADIUS_FULL, RADIUS_SM, SIDEBAR_WIDTH, SM, TITLE_SM, XL, XS,
+    parse_hex_color, Theme, BODY_MD, BODY_SM, HEADLINE_LG, LABEL_MD, LABEL_PALETTE, LABEL_SM, LG,
+    LIST_PANE_WIDTH, MD, MONO_SM, RADIUS_DEFAULT, RADIUS_FULL, RADIUS_SM, SIDEBAR_WIDTH, SM,
+    TITLE_MD, TITLE_SM, XL, XS,
 };
 use crate::threading::build_threaded_rows;
 use crate::worker::{
@@ -85,17 +99,56 @@ fn build_cached_view(payload: LoadedMessagePayload) -> Rc<CachedMessageView> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NavFilter {
-    Inbox,
-    AllMail,
-    WithAttachments,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NavTarget {
+    Folder(String),
+    Starred,
+    Label(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lang {
+pub(crate) enum ListFilterPill {
+    All,
+    Unread,
+    Attachments,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lang {
     En,
     Vi,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickFilesTarget {
+    ComposeModal,
+    InlineComposer,
+}
+
+pub(crate) fn build_message_filter(
+    account_id: Option<String>,
+    nav: &NavTarget,
+    pill: ListFilterPill,
+    query: &str,
+) -> MessageFilter {
+    MessageFilter {
+        account_id,
+        query: (!query.trim().is_empty()).then(|| query.to_string()),
+        folder: match nav {
+            NavTarget::Folder(f) => Some(f.clone()),
+            _ => None,
+        },
+        label_id: match nav {
+            NavTarget::Label(id) => Some(id.clone()),
+            _ => None,
+        },
+        starred_only: matches!(nav, NavTarget::Starred),
+        include_trash: matches!(nav, NavTarget::Folder(f) if f == FOLDER_TRASH),
+        unread_only: matches!(pill, ListFilterPill::Unread),
+        with_attachments_only: matches!(pill, ListFilterPill::Attachments),
+        limit: None,
+        offset: None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +188,7 @@ struct ComposerState {
     show_bcc: bool,
     subject: String,
     body: String,
+    attachments: Vec<OutgoingAttachment>,
     show_quoted: bool,
     original_sender: String,
     original_date_ts: i64,
@@ -145,8 +199,12 @@ pub struct SnapMailApp {
     theme: Theme,
     lang: Lang,
     worker: Option<WorkerHandle>,
+    account_id: String,
     account_email: String,
-    active_filter: NavFilter,
+    folders: Vec<Folder>,
+    labels: Vec<Label>,
+    active_nav: NavTarget,
+    list_pill: ListFilterPill,
     messages: Vec<MessageHeader>,
     selected_id: Option<String>,
     selected_view: Option<Rc<CachedMessageView>>,
@@ -158,16 +216,34 @@ pub struct SnapMailApp {
     last_synced_count: Option<usize>,
     drafts: HashMap<String, Draft>,
     composer: Option<ComposerState>,
+    compose_modal: Option<ComposeModalState>,
     is_sending: bool,
     composer_status: Option<(bool, String)>,
     demo_reply_seeded: bool,
     collapsed_threads: HashSet<String>,
     show_quoted_history: bool,
+    show_new_folder_input: bool,
+    new_folder_name: String,
+    show_new_label_input: bool,
+    new_label_name: String,
+    new_label_color_idx: usize,
+    pending_pick_target: Option<PickFilesTarget>,
+    pick_files_rx: Option<Receiver<Vec<PathBuf>>>,
+    pending_save_target: Option<(String, usize)>,
+    save_file_rx: Option<Receiver<Option<PathBuf>>>,
+    pending_toasts: Vec<String>,
+    pub(crate) pending_open_settings: Option<u8>,
+    pub(crate) pending_rule_for_sender: Option<String>,
 }
 
 impl SnapMailApp {
     pub fn new() -> Self {
-        let account_email = load_startup_account_info()
+        let startup_acc = load_startup_account_info();
+        let account_id = startup_acc
+            .as_ref()
+            .map(|a| a.id.clone())
+            .unwrap_or_default();
+        let account_email = startup_acc
             .map(|a| a.email)
             .unwrap_or_else(|| "demo@snapmail.local".to_string());
 
@@ -175,8 +251,12 @@ impl SnapMailApp {
             theme: Theme::light(),
             lang: Lang::En,
             worker: None,
+            account_id,
             account_email,
-            active_filter: NavFilter::Inbox,
+            folders: Vec::new(),
+            labels: Vec::new(),
+            active_nav: NavTarget::Folder(FOLDER_INBOX.to_string()),
+            list_pill: ListFilterPill::All,
             messages: Vec::new(),
             selected_id: None,
             selected_view: None,
@@ -188,17 +268,130 @@ impl SnapMailApp {
             last_synced_count: None,
             drafts: HashMap::new(),
             composer: None,
+            compose_modal: None,
             is_sending: false,
             composer_status: None,
             demo_reply_seeded: false,
             collapsed_threads: HashSet::new(),
             show_quoted_history: false,
+            show_new_folder_input: false,
+            new_folder_name: String::new(),
+            show_new_label_input: false,
+            new_label_name: String::new(),
+            new_label_color_idx: 0,
+            pending_pick_target: None,
+            pick_files_rx: None,
+            pending_save_target: None,
+            save_file_rx: None,
+            pending_toasts: Vec::new(),
+            pending_open_settings: None,
+            pending_rule_for_sender: None,
         }
     }
 
     fn send_cmd(&self, cmd: AppCommand) {
         if let Some(ref w) = self.worker {
             w.send(cmd);
+        }
+    }
+
+    fn dispatch_current_filter(&self) {
+        if matches!(&self.active_nav, NavTarget::Folder(f) if f == FOLDER_DRAFTS) {
+            return;
+        }
+        let account_opt = (!self.account_id.is_empty()).then(|| self.account_id.clone());
+        let filter = build_message_filter(
+            account_opt,
+            &self.active_nav,
+            self.list_pill,
+            &self.search_query,
+        );
+        self.send_cmd(AppCommand::SetFilter(filter));
+    }
+
+    fn select_nav(&mut self, nav: NavTarget) {
+        self.active_nav = nav;
+        self.dispatch_current_filter();
+    }
+
+    fn open_compose_modal(&mut self) {
+        self.compose_modal = Some(ComposeModalState::new(self.account_id.clone()));
+    }
+
+    fn open_draft_in_modal(&mut self, draft: &Draft) {
+        self.compose_modal = Some(ComposeModalState {
+            draft_id: Some(draft.id.clone()),
+            account_id: draft.account_id.clone(),
+            to_addrs: draft.to_addrs.clone(),
+            cc_addrs: draft.cc_addrs.clone(),
+            bcc_addrs: draft.bcc_addrs.clone(),
+            show_cc: !draft.cc_addrs.trim().is_empty(),
+            show_bcc: !draft.bcc_addrs.trim().is_empty(),
+            subject: draft.subject.clone(),
+            body: draft.body.clone(),
+            attachments: Vec::new(),
+            status: Some((
+                false,
+                match self.lang {
+                    Lang::En => format!("Draft saved • {}", format_hhmm(draft.updated_ts)),
+                    Lang::Vi => format!("Đã lưu nháp • {}", format_hhmm(draft.updated_ts)),
+                },
+            )),
+        });
+    }
+
+    fn start_pick_files(&mut self, target: PickFilesTarget, waker: Waker) {
+        self.pending_pick_target = Some(target);
+        self.pick_files_rx = Some(spawn_pick_files_dialog(waker));
+    }
+
+    fn start_save_attachment(&mut self, message_id: String, idx: usize, filename: String, waker: Waker) {
+        self.pending_save_target = Some((message_id, idx));
+        self.save_file_rx = Some(spawn_save_file_dialog(filename, waker));
+    }
+
+    fn poll_file_dialogs(&mut self) {
+        if let Some(ref rx) = self.pick_files_rx {
+            if let Ok(paths) = rx.try_recv() {
+                let target = self.pending_pick_target.take();
+                self.pick_files_rx = None;
+                if !paths.is_empty() {
+                    let (loaded, errs) = load_outgoing_attachments(&paths);
+                    match target {
+                        Some(PickFilesTarget::ComposeModal) => {
+                            if let Some(ref mut modal) = self.compose_modal {
+                                modal.attachments.extend(loaded);
+                                if let Some(first_err) = errs.into_iter().next() {
+                                    modal.status = Some((true, first_err));
+                                }
+                            }
+                        }
+                        Some(PickFilesTarget::InlineComposer) => {
+                            if let Some(ref mut comp) = self.composer {
+                                comp.attachments.extend(loaded);
+                                if let Some(first_err) = errs.into_iter().next() {
+                                    self.composer_status = Some((true, first_err));
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+
+        if let Some(ref rx) = self.save_file_rx {
+            if let Ok(maybe_path) = rx.try_recv() {
+                let target = self.pending_save_target.take();
+                self.save_file_rx = None;
+                if let (Some(dest_path), Some((message_id, attachment_index))) = (maybe_path, target) {
+                    self.send_cmd(AppCommand::SaveAttachment {
+                        message_id,
+                        attachment_index,
+                        dest_path,
+                    });
+                }
+            }
         }
     }
 
@@ -273,6 +466,7 @@ impl SnapMailApp {
                 show_bcc,
                 subject: draft.subject,
                 body: draft.body,
+                attachments: Vec::new(),
                 show_quoted: false,
                 original_sender: detail.header.from_addr.clone(),
                 original_date_ts: detail.header.date_ts,
@@ -312,6 +506,7 @@ impl SnapMailApp {
             show_bcc: false,
             subject,
             body: String::new(),
+            attachments: Vec::new(),
             show_quoted: false,
             original_sender: detail.header.from_addr.clone(),
             original_date_ts: detail.header.date_ts,
@@ -357,6 +552,14 @@ impl SnapMailApp {
             &c.subject,
             &c.original_plain_body,
         );
+        let in_reply_to = self
+            .selected_view
+            .as_ref()
+            .and_then(|v| v.detail.header.message_id_header.clone());
+        let references = self
+            .selected_view
+            .as_ref()
+            .and_then(|v| v.detail.header.references_header.clone());
         let message = OutgoingMessage {
             from: self.account_email.clone(),
             to,
@@ -364,9 +567,9 @@ impl SnapMailApp {
             bcc,
             subject: c.subject.clone(),
             plain_body: full_body,
-            in_reply_to: None,
-            references: None,
-            attachments: Vec::new(),
+            in_reply_to,
+            references,
+            attachments: c.attachments.clone(),
         };
         self.is_sending = true;
         self.composer_status = Some((
@@ -413,9 +616,10 @@ impl SnapMailApp {
         self.messages
             .iter()
             .enumerate()
-            .filter_map(|(idx, m)| match self.active_filter {
-                NavFilter::Inbox | NavFilter::AllMail => Some(idx),
-                NavFilter::WithAttachments => m.has_attachments.then_some(idx),
+            .filter_map(|(idx, m)| match self.list_pill {
+                ListFilterPill::All => Some(idx),
+                ListFilterPill::Unread => (!m.is_read).then_some(idx),
+                ListFilterPill::Attachments => m.has_attachments.then_some(idx),
             })
             .collect()
     }
@@ -444,13 +648,55 @@ impl SnapMailApp {
                     }
                     AppEvent::MessagesLoaded(list) => {
                         self.messages = list;
+                        if let Some(ref sel_id) = self.selected_id {
+                            if let Some(updated_hdr) =
+                                self.messages.iter().find(|m| &m.id == sel_id).cloned()
+                            {
+                                if let Some(ref mut view_rc) = self.selected_view {
+                                    let mut cloned = CachedMessageView {
+                                        detail: view_rc.detail.clone(),
+                                        primary_blocks: view_rc.primary_blocks.clone(),
+                                        quoted_blocks: view_rc.quoted_blocks.clone(),
+                                        bitmaps: view_rc.bitmaps.clone(),
+                                    };
+                                    cloned.detail.header = updated_hdr;
+                                    let new_rc = Rc::new(cloned);
+                                    *view_rc = Rc::clone(&new_rc);
+                                    self.view_cache.insert(sel_id.clone(), new_rc);
+                                }
+                            } else {
+                                self.selected_id = None;
+                                self.selected_view = None;
+                            }
+                        }
                         if self.selected_id.is_none() {
                             if let Some(first) = self.messages.first() {
-                                self.selected_id = Some(first.id.clone());
+                                let first_id = first.id.clone();
+                                self.selected_id = Some(first_id.clone());
+                                if let Some(cached) = self.view_cache.get(&first_id) {
+                                    self.selected_view = Some(cached);
+                                } else {
+                                    self.send_cmd(AppCommand::SelectMessage(first_id));
+                                }
                             }
                         }
                     }
                     AppEvent::MessageBodyLoaded(_) => {}
+                    AppEvent::FoldersLoaded(folders) => {
+                        self.folders = folders;
+                    }
+                    AppEvent::LabelsLoaded(labels) => {
+                        self.labels = labels;
+                    }
+                    AppEvent::AccountSettingsLoaded(settings)
+                    | AppEvent::AccountSettingsSaved(settings) => {
+                        if !settings.id.is_empty() {
+                            self.account_id = settings.id;
+                        }
+                        if !settings.email.is_empty() {
+                            self.account_email = settings.email;
+                        }
+                    }
                     AppEvent::DraftsLoaded(list) => {
                         self.drafts.clear();
                         for d in list {
@@ -466,16 +712,21 @@ impl SnapMailApp {
                             .reply_to_message_id
                             .clone()
                             .unwrap_or_else(|| draft.id.clone());
-                        if let Some(ref mut c) = self.composer {
-                            if c.reply_to_message_id == key {
-                                c.draft_id = Some(draft.id.clone());
-                            }
-                        }
                         let hhmm = format_hhmm(draft.updated_ts);
                         let status = match self.lang {
                             Lang::En => format!("Draft saved • {hhmm}"),
                             Lang::Vi => format!("Đã lưu nháp • {hhmm}"),
                         };
+                        if draft.reply_to_message_id.is_none() {
+                            if let Some(ref mut modal) = self.compose_modal {
+                                modal.draft_id = Some(draft.id.clone());
+                                modal.status = Some((false, status.clone()));
+                            }
+                        } else if let Some(ref mut c) = self.composer {
+                            if c.reply_to_message_id == key {
+                                c.draft_id = Some(draft.id.clone());
+                            }
+                        }
                         self.composer_status = Some((false, status));
                         self.drafts.insert(key, draft);
                     }
@@ -484,17 +735,19 @@ impl SnapMailApp {
                     }
                     AppEvent::SendStarted => {
                         self.is_sending = true;
-                        self.composer_status = Some((
-                            false,
-                            match self.lang {
-                                Lang::En => "Sending...".to_string(),
-                                Lang::Vi => "Đang gửi...".to_string(),
-                            },
-                        ));
+                        let sending_msg = match self.lang {
+                            Lang::En => "Sending...".to_string(),
+                            Lang::Vi => "Đang gửi...".to_string(),
+                        };
+                        self.composer_status = Some((false, sending_msg.clone()));
+                        if let Some(ref mut modal) = self.compose_modal {
+                            modal.status = Some((false, sending_msg));
+                        }
                     }
-                    AppEvent::SendFinished(_summary) => {
+                    AppEvent::SendFinished(summary) => {
                         self.is_sending = false;
                         self.composer = None;
+                        self.compose_modal = None;
                         self.composer_status = Some((
                             false,
                             match self.lang {
@@ -502,12 +755,54 @@ impl SnapMailApp {
                                 Lang::Vi => "Đã gửi".to_string(),
                             },
                         ));
+                        self.pending_toasts.push(summary);
+                    }
+                    AppEvent::TrashEmptied(count) => {
+                        let msg = match self.lang {
+                            Lang::En => format!("Emptied Trash ({count} deleted)"),
+                            Lang::Vi => format!("Đã dọn Thùng rác ({count} thư)"),
+                        };
+                        self.pending_toasts.push(msg);
+                    }
+                    AppEvent::MessageDeleted(_) => {
+                        let msg = match self.lang {
+                            Lang::En => "Message permanently deleted".to_string(),
+                            Lang::Vi => "Đã xóa vĩnh viễn thư".to_string(),
+                        };
+                        self.pending_toasts.push(msg);
+                    }
+                    AppEvent::RulesRunFinished {
+                        folder: _,
+                        modified_count,
+                    } => {
+                        let msg = match self.lang {
+                            Lang::En => format!("Rules applied to {modified_count} messages"),
+                            Lang::Vi => format!("Đã áp dụng quy tắc cho {modified_count} thư"),
+                        };
+                        self.pending_toasts.push(msg);
+                    }
+                    AppEvent::AttachmentSaved { filename, path } => {
+                        let msg = match self.lang {
+                            Lang::En => format!("Saved {filename} to {path}"),
+                            Lang::Vi => format!("Đã lưu {filename} vào {path}"),
+                        };
+                        self.pending_toasts.push(msg);
+                    }
+                    AppEvent::AttachmentOpened { filename, .. } => {
+                        let msg = match self.lang {
+                            Lang::En => format!("Opened {filename}"),
+                            Lang::Vi => format!("Đã mở {filename}"),
+                        };
+                        self.pending_toasts.push(msg);
                     }
                     AppEvent::Error(msg) => {
                         self.is_syncing = false;
                         self.is_sending = false;
                         self.status_error = Some(msg.clone());
-                        self.composer_status = Some((true, msg));
+                        self.composer_status = Some((true, msg.clone()));
+                        if let Some(ref mut modal) = self.compose_modal {
+                            modal.status = Some((true, msg));
+                        }
                     }
                     _ => {}
                 },
@@ -563,14 +858,49 @@ impl SnapMailApp {
         }
     }
 
-    fn nav_label(&self, filter: NavFilter) -> &'static str {
-        match (self.lang, filter) {
-            (Lang::En, NavFilter::Inbox) => "Inbox",
-            (Lang::En, NavFilter::AllMail) => "All Mail",
-            (Lang::En, NavFilter::WithAttachments) => "With Attachments",
-            (Lang::Vi, NavFilter::Inbox) => "Hộp thư đến",
-            (Lang::Vi, NavFilter::AllMail) => "Tất cả thư",
-            (Lang::Vi, NavFilter::WithAttachments) => "Có tệp đính kèm",
+    fn system_folder_label(&self, slug: &str) -> &'static str {
+        match (self.lang, slug) {
+            (Lang::En, FOLDER_INBOX) => "Inbox",
+            (Lang::En, FOLDER_SENT) => "Sent",
+            (Lang::En, FOLDER_DRAFTS) => "Drafts",
+            (Lang::En, FOLDER_ARCHIVE) => "Archive",
+            (Lang::En, FOLDER_TRASH) => "Trash",
+            (Lang::Vi, FOLDER_INBOX) => "Hộp thư đến",
+            (Lang::Vi, FOLDER_SENT) => "Đã gửi",
+            (Lang::Vi, FOLDER_DRAFTS) => "Thư nháp",
+            (Lang::Vi, FOLDER_ARCHIVE) => "Lưu trữ",
+            (Lang::Vi, FOLDER_TRASH) => "Thùng rác",
+            _ => "Folder",
+        }
+    }
+
+    fn active_nav_title(&self) -> String {
+        match &self.active_nav {
+            NavTarget::Starred => match self.lang {
+                Lang::En => "Starred".to_string(),
+                Lang::Vi => "Có gắn sao".to_string(),
+            },
+            NavTarget::Folder(slug) => {
+                if let Some(f) = self
+                    .folders
+                    .iter()
+                    .find(|f| f.slug == *slug || f.id == *slug)
+                {
+                    if f.is_system {
+                        self.system_folder_label(&f.slug).to_string()
+                    } else {
+                        f.name.clone()
+                    }
+                } else {
+                    self.system_folder_label(slug).to_string()
+                }
+            }
+            NavTarget::Label(id) => self
+                .labels
+                .iter()
+                .find(|l| l.id == *id)
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| "Label".to_string()),
         }
     }
 
@@ -593,7 +923,7 @@ impl SnapMailApp {
 
     fn render_top_bar(&mut self, ui: &mut Ui<'_>) {
         let t = self.theme;
-        let center_title = format!("SnapMail — {}", self.nav_label(self.active_filter));
+        let center_title = format!("SnapMail — {}", self.active_nav_title());
 
         ui.container(
             Style::row()
@@ -768,147 +1098,411 @@ impl SnapMailApp {
         });
     }
 
+    fn folder_counts(&self, slug: &str) -> (usize, usize) {
+        self.folders
+            .iter()
+            .find(|f| f.slug == slug)
+            .map(|f| (f.unread_count, f.total_count))
+            .unwrap_or((0, 0))
+    }
+
     fn render_sidebar(&mut self, ui: &mut Ui<'_>) {
         let t = self.theme;
+        let mut next_nav: Option<NavTarget> = None;
+        let mut open_compose = false;
+        let mut do_sync = false;
+        let mut create_folder_name: Option<String> = None;
+        let mut create_label_req: Option<(String, String)> = None;
+        let mut open_settings = false;
+
         ui.container(
             Style::column()
                 .w(SIDEBAR_WIDTH)
                 .h_fill()
                 .bg(t.surface_sidebar)
                 .p(MD)
-                .gap(MD),
+                .gap(SM),
         )
         .children(|ui| {
-            // Compact single-line account pill
-            ui.container(
-                Style::row()
-                    .w_fill()
-                    .bg(t.surface)
-                    .border(1.0, t.outline)
-                    .rounded(RADIUS_DEFAULT)
-                    .px(10.0)
-                    .py(7.0)
-                    .gap(SM)
-                    .items_center(),
-            )
-            .children(|ui| {
-                ui.container(
-                    Style::row()
-                        .size(8.0, 8.0)
-                        .rounded(RADIUS_FULL)
-                        .bg(t.primary),
-                );
-                ui.text(&self.account_email)
-                    .text_size(MONO_SM)
-                    .mono()
-                    .truncate();
-            });
+            // Primary + Compose button
+            let compose_label = match self.lang {
+                Lang::En => "Compose",
+                Lang::Vi => "Soạn thư",
+            };
+            if ui
+                .button(compose_label)
+                .icon(IconName::Plus)
+                .primary()
+                .w_fill()
+                .clicked()
+            {
+                open_compose = true;
+            }
 
-            // Primary Sync Now button + centered status line directly beneath
-            ui.container(Style::column().w_fill().gap(6.0).items_center())
+            // Compact Sync Now button + status line
+            let sync_label = match (self.is_syncing, self.lang) {
+                (true, Lang::En) => "Syncing...",
+                (true, Lang::Vi) => "Đang đồng bộ...",
+                (false, Lang::En) => "Sync Now",
+                (false, Lang::Vi) => "Đồng bộ ngay",
+            };
+            let sync_btn = ui
+                .button(sync_label)
+                .icon(IconName::Refresh)
+                .outline()
+                .small()
+                .w_fill()
+                .loading(self.is_syncing);
+            if sync_btn.clicked() && !self.is_syncing {
+                do_sync = true;
+            }
+
+            let status_color = if self.status_error.is_some() {
+                t.error
+            } else {
+                t.on_surface_muted
+            };
+            ui.text(self.sync_status_label())
+                .text_size(11.0)
+                .text_color(status_color)
+                .tabular_nums(true)
+                .truncate();
+
+            ui.separator();
+
+            // Scrollable navigation: System Folders, Custom Folders, Labels
+            let inbox_unread = self.folder_counts(FOLDER_INBOX).0;
+            let drafts_count = self.drafts.len();
+            let trash_total = self.folder_counts(FOLDER_TRASH).1;
+            let custom_folders: Vec<Folder> = self
+                .folders
+                .iter()
+                .filter(|f| !f.is_system)
+                .cloned()
+                .collect();
+            let labels_list = self.labels.clone();
+
+            ui.scroll()
+                .h_fill()
+                .w_fill()
+                .scrollbar(Scrollbar::Hover)
                 .children(|ui| {
-                    let sync_label = match (self.is_syncing, self.lang) {
-                        (true, Lang::En) => "Syncing...",
-                        (true, Lang::Vi) => "Đang đồng bộ...",
-                        (false, Lang::En) => "Sync Now",
-                        (false, Lang::Vi) => "Đồng bộ ngay",
-                    };
-                    let sync_btn = ui
-                        .button(sync_label)
-                        .icon(IconName::Refresh)
-                        .primary()
-                        .w_fill()
-                        .loading(self.is_syncing);
-                    if sync_btn.clicked() && !self.is_syncing {
-                        self.send_cmd(AppCommand::SyncAccount);
-                    }
+                    ui.container(Style::column().w_fill().gap(2.0)).children(|ui| {
+                        let system_items: Vec<(NavTarget, IconName, &str, Option<usize>)> = vec![
+                            (
+                                NavTarget::Folder(FOLDER_INBOX.to_string()),
+                                IconName::Inbox,
+                                self.system_folder_label(FOLDER_INBOX),
+                                (inbox_unread > 0).then_some(inbox_unread),
+                            ),
+                            (
+                                NavTarget::Starred,
+                                IconName::Star,
+                                match self.lang {
+                                    Lang::En => "Starred",
+                                    Lang::Vi => "Có gắn sao",
+                                },
+                                None,
+                            ),
+                            (
+                                NavTarget::Folder(FOLDER_SENT.to_string()),
+                                IconName::Send,
+                                self.system_folder_label(FOLDER_SENT),
+                                None,
+                            ),
+                            (
+                                NavTarget::Folder(FOLDER_DRAFTS.to_string()),
+                                IconName::FileText,
+                                self.system_folder_label(FOLDER_DRAFTS),
+                                (drafts_count > 0).then_some(drafts_count),
+                            ),
+                            (
+                                NavTarget::Folder(FOLDER_ARCHIVE.to_string()),
+                                IconName::Archive,
+                                self.system_folder_label(FOLDER_ARCHIVE),
+                                None,
+                            ),
+                            (
+                                NavTarget::Folder(FOLDER_TRASH.to_string()),
+                                IconName::Trash,
+                                self.system_folder_label(FOLDER_TRASH),
+                                (trash_total > 0).then_some(trash_total),
+                            ),
+                        ];
 
-                    let status_color = if self.status_error.is_some() {
-                        t.error
-                    } else {
-                        t.on_surface_muted
-                    };
-                    ui.text(self.sync_status_label())
-                        .text_size(LABEL_SM)
-                        .text_color(status_color)
-                        .tabular_nums(true);
-                });
+                        for (target, icon, label, badge) in system_items {
+                            let active = self.active_nav == target;
+                            if sidebar_nav_row(ui, t, icon, None, label, badge, active) {
+                                next_nav = Some(target);
+                            }
+                        }
 
-            // Clean nav items directly below
-            let unread_count = self.messages.iter().filter(|m| !m.is_read).count();
-            ui.container(Style::column().w_fill().gap(XS)).children(|ui| {
-                for (filter, icon, badge) in [
-                    (NavFilter::Inbox, IconName::Inbox, Some(unread_count)),
-                    (NavFilter::AllMail, IconName::Mail, None),
-                    (NavFilter::WithAttachments, IconName::Paperclip, None),
-                ] {
-                    let active = self.active_filter == filter;
-                    let row_bg = if active {
-                        t.primary_tint
-                    } else {
-                        t.surface_sidebar
-                    };
-                    let text_color = if active {
-                        t.on_primary_tint
-                    } else {
-                        t.on_surface_muted
-                    };
-                    let icon_color = if active {
-                        t.primary
-                    } else {
-                        t.on_surface_muted
-                    };
-
-                    let ((), resp) = ui
-                        .container(
+                        // FOLDERS section
+                        ui.container(
                             Style::row()
                                 .w_fill()
-                                .bg(row_bg)
-                                .rounded(RADIUS_DEFAULT)
-                                .px(10.0)
-                                .py(7.0)
+                                .pt(MD)
+                                .pb(XS)
+                                .px(6.0)
                                 .items_center()
                                 .justify_between(),
                         )
-                        .hover(|s| {
-                            if active {
-                                s.bg(t.primary_tint)
-                            } else {
-                                s.bg(t.surface_hover)
-                            }
-                        })
-                        .children_with_response(|ui| {
-                            ui.row().items_center().gap(SM).children(|ui| {
-                                ui.icon(icon).size(15).text_color(icon_color);
-                                let lbl = ui
-                                    .text(self.nav_label(filter))
-                                    .text_size(LABEL_MD)
-                                    .text_color(text_color);
-                                if active {
-                                    lbl.font_semibold();
-                                } else {
-                                    lbl.font_medium();
-                                }
-                            });
-                            if let Some(count) = badge {
-                                ui.text(count.to_string())
-                                    .text_size(LABEL_SM)
-                                    .font_semibold()
-                                    .text_color(t.primary)
-                                    .tabular_nums(true);
+                        .children(|ui| {
+                            let hdr = match self.lang {
+                                Lang::En => "FOLDERS",
+                                Lang::Vi => "THƯ MỤC",
+                            };
+                            ui.text(hdr).text_size(11.0).font_semibold().muted();
+                            let add_tip = match self.lang {
+                                Lang::En => "New folder",
+                                Lang::Vi => "Thư mục mới",
+                            };
+                            if ui
+                                .button("")
+                                .icon(IconName::Plus)
+                                .icon_only()
+                                .tooltip(add_tip)
+                                .ghost()
+                                .small()
+                                .clicked()
+                            {
+                                self.show_new_folder_input = !self.show_new_folder_input;
+                                self.new_folder_name.clear();
                             }
                         });
 
-                    if resp.clicked() {
-                        self.active_filter = filter;
+                        if self.show_new_folder_input {
+                            let ph = match self.lang {
+                                Lang::En => "Folder name...",
+                                Lang::Vi => "Tên thư mục...",
+                            };
+                            ui.row().w_fill().gap(XS).items_center().children(|ui| {
+                                let resp = ui
+                                    .text_input(&mut self.new_folder_name)
+                                    .small()
+                                    .w_fill()
+                                    .placeholder(ph)
+                                    .response();
+                                let ok_tip = match self.lang {
+                                    Lang::En => "Create folder",
+                                    Lang::Vi => "Tạo thư mục",
+                                };
+                                let submitted = resp.focused() && ui.take_key(Key::Enter);
+                                if submitted
+                                    || ui
+                                        .button("")
+                                        .icon(IconName::Check)
+                                        .icon_only()
+                                        .tooltip(ok_tip)
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                {
+                                    let trimmed = self.new_folder_name.trim().to_string();
+                                    if !trimmed.is_empty() {
+                                        create_folder_name = Some(trimmed);
+                                    }
+                                    self.show_new_folder_input = false;
+                                    self.new_folder_name.clear();
+                                }
+                            });
+                        }
+
+                        for folder in &custom_folders {
+                            let target = NavTarget::Folder(folder.slug.clone());
+                            let active = self.active_nav == target;
+                            let badge = (folder.unread_count > 0).then_some(folder.unread_count);
+                            if sidebar_nav_row(
+                                ui,
+                                t,
+                                IconName::Folder,
+                                None,
+                                &folder.name,
+                                badge,
+                                active,
+                            ) {
+                                next_nav = Some(target);
+                            }
+                        }
+
+                        // LABELS section
+                        ui.container(
+                            Style::row()
+                                .w_fill()
+                                .pt(MD)
+                                .pb(XS)
+                                .px(6.0)
+                                .items_center()
+                                .justify_between(),
+                        )
+                        .children(|ui| {
+                            let hdr = match self.lang {
+                                Lang::En => "LABELS",
+                                Lang::Vi => "NHÃN",
+                            };
+                            ui.text(hdr).text_size(11.0).font_semibold().muted();
+                            let add_tip = match self.lang {
+                                Lang::En => "New label",
+                                Lang::Vi => "Nhãn mới",
+                            };
+                            if ui
+                                .button("")
+                                .icon(IconName::Plus)
+                                .icon_only()
+                                .tooltip(add_tip)
+                                .ghost()
+                                .small()
+                                .clicked()
+                            {
+                                self.show_new_label_input = !self.show_new_label_input;
+                                self.new_label_name.clear();
+                            }
+                        });
+
+                        if self.show_new_label_input {
+                            let ph = match self.lang {
+                                Lang::En => "Label name...",
+                                Lang::Vi => "Tên nhãn...",
+                            };
+                            ui.row().w_fill().gap(XS).items_center().children(|ui| {
+                                let resp = ui
+                                    .text_input(&mut self.new_label_name)
+                                    .small()
+                                    .w_fill()
+                                    .placeholder(ph)
+                                    .response();
+                                let ok_tip = match self.lang {
+                                    Lang::En => "Create label",
+                                    Lang::Vi => "Tạo nhãn",
+                                };
+                                let submitted = resp.focused() && ui.take_key(Key::Enter);
+                                if submitted
+                                    || ui
+                                        .button("")
+                                        .icon(IconName::Check)
+                                        .icon_only()
+                                        .tooltip(ok_tip)
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                {
+                                    let trimmed = self.new_label_name.trim().to_string();
+                                    if !trimmed.is_empty() {
+                                        let color_hex = LABEL_PALETTE
+                                            [self.new_label_color_idx % LABEL_PALETTE.len()]
+                                        .to_string();
+                                        self.new_label_color_idx =
+                                            self.new_label_color_idx.wrapping_add(1);
+                                        create_label_req = Some((trimmed, color_hex));
+                                    }
+                                    self.show_new_label_input = false;
+                                    self.new_label_name.clear();
+                                }
+                            });
+                        }
+
+                        for lbl in &labels_list {
+                            let target = NavTarget::Label(lbl.id.clone());
+                            let active = self.active_nav == target;
+                            let dot_color = parse_hex_color(&lbl.color_hex);
+                            let badge = (lbl.message_count > 0).then_some(lbl.message_count);
+                            if sidebar_nav_row(
+                                ui,
+                                t,
+                                IconName::Tag,
+                                Some(dot_color),
+                                &lbl.name,
+                                badge,
+                                active,
+                            ) {
+                                next_nav = Some(target);
+                            }
+                        }
+                    });
+                });
+
+            ui.separator();
+
+            // Bottom pinned footer: account pill + Settings gear button
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .gap(XS)
+                .children(|ui| {
+                    ui.container(
+                        Style::row()
+                            .w(156.0)
+                            .bg(t.surface)
+                            .border(1.0, t.outline)
+                            .rounded(RADIUS_DEFAULT)
+                            .px(SM)
+                            .py(6.0)
+                            .gap(6.0)
+                            .items_center(),
+                    )
+                    .children(|ui| {
+                        ui.container(
+                            Style::row()
+                                .size(7.0, 7.0)
+                                .rounded(RADIUS_FULL)
+                                .bg(t.primary),
+                        );
+                        ui.text(&self.account_email)
+                            .text_size(MONO_SM)
+                            .mono()
+                            .truncate();
+                    });
+
+                    let settings_tip = match self.lang {
+                        Lang::En => "Settings",
+                        Lang::Vi => "Cài đặt",
+                    };
+                    if ui
+                        .button("")
+                        .icon(IconName::Gear)
+                        .icon_only()
+                        .tooltip(settings_tip)
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        open_settings = true;
                     }
-                }
-            });
+                });
         });
+
+        if open_compose {
+            self.open_compose_modal();
+        }
+        if do_sync && !self.is_syncing {
+            self.send_cmd(AppCommand::SyncAccount);
+        }
+        if let Some(name) = create_folder_name {
+            self.send_cmd(AppCommand::CreateFolder(name));
+        }
+        if let Some((name, color_hex)) = create_label_req {
+            self.send_cmd(AppCommand::CreateLabel { name, color_hex });
+        }
+        if let Some(target) = next_nav {
+            self.select_nav(target);
+        }
+        if open_settings {
+            self.pending_open_settings = Some(0);
+        }
     }
 
     fn render_message_list(&mut self, ui: &mut Ui<'_>) {
         let t = self.theme;
+        let is_drafts_view = matches!(&self.active_nav, NavTarget::Folder(f) if f == FOLDER_DRAFTS);
+        let is_trash_view = matches!(&self.active_nav, NavTarget::Folder(f) if f == FOLDER_TRASH);
+        let is_sent_view = matches!(&self.active_nav, NavTarget::Folder(f) if f == FOLDER_SENT);
+
+        let mut next_pill: Option<ListFilterPill> = None;
+        let mut do_empty_trash = false;
+        let mut open_draft: Option<Draft> = None;
+        let mut toggle_star: Option<(String, bool)> = None;
+
         ui.container(
             Style::column()
                 .w(LIST_PANE_WIDTH)
@@ -945,279 +1539,619 @@ impl SnapMailApp {
 
             ui.separator();
 
+            // Active folder/label title + count + Empty Trash button
             let visible_indices = self.visible_message_indices();
+            let item_count = if is_drafts_view {
+                self.drafts.len()
+            } else {
+                visible_indices.len()
+            };
+            let count_label = match self.lang {
+                Lang::En => format!("{item_count} messages"),
+                Lang::Vi => format!("{item_count} thư"),
+            };
 
-            if visible_indices.is_empty() {
-                let empty_msg = match self.lang {
-                    Lang::En => "No messages found",
-                    Lang::Vi => "Không có thư nào",
-                };
-                ui.container(Style::column().fill().items_center().justify_center().p(XL))
-                    .children(|ui| {
-                        ui.text(empty_msg).text_size(BODY_SM).muted();
-                    });
-                return;
-            }
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .px(LG)
+                    .py(SM)
+                    .items_center()
+                    .justify_between()
+                    .gap(SM),
+            )
+            .children(|ui| {
+                ui.text(self.active_nav_title())
+                    .text_size(TITLE_MD)
+                    .font_semibold()
+                    .truncate();
 
-            let threaded_rows =
-                build_threaded_rows(&self.messages, &visible_indices, &self.collapsed_threads);
-
-            if !search_resp.focused() && !threaded_rows.is_empty() {
-                let step = if ui.take_key(Key::Down) {
-                    Some(1isize)
-                } else if ui.take_key(Key::Up) {
-                    Some(-1isize)
-                } else {
-                    None
-                };
-                if let Some(delta) = step {
-                    let cur_pos = self
-                        .selected_id
-                        .as_deref()
-                        .and_then(|sel| {
-                            threaded_rows
-                                .iter()
-                                .position(|r| self.messages[r.msg_index].id == sel)
-                        })
-                        .unwrap_or(0);
-                    let next_pos = (cur_pos as isize + delta)
-                        .clamp(0, (threaded_rows.len() - 1) as isize)
-                        as usize;
-                    let next_id = self.messages[threaded_rows[next_pos].msg_index].id.clone();
-                    if self.selected_id.as_deref() != Some(next_id.as_str()) {
-                        self.select_message_by_id(next_id);
-                        ui.request_repaint();
+                ui.row().items_center().gap(SM).children(|ui| {
+                    if is_trash_view && !self.messages.is_empty() {
+                        let empty_btn_label = match self.lang {
+                            Lang::En => "Empty Trash",
+                            Lang::Vi => "Dọn thùng rác",
+                        };
+                        if ui.button(empty_btn_label).outline().small().clicked() {
+                            do_empty_trash = true;
+                        }
                     }
-                }
-            }
+                    ui.text(count_label)
+                        .text_size(LABEL_SM)
+                        .muted()
+                        .tabular_nums(true);
+                });
+            });
 
-            let mut newly_selected: Option<String> = None;
-            let mut toggled_thread: Option<String> = None;
-            ui.scroll()
-                .h_fill()
-                .w_fill()
-                .scrollbar(Scrollbar::Hover)
+            // Filter pills (All, Unread, Attachments)
+            if !is_drafts_view {
+                ui.container(
+                    Style::row()
+                        .w_fill()
+                        .px(LG)
+                        .pb(SM)
+                        .items_center()
+                        .gap(6.0),
+                )
                 .children(|ui| {
-                    for row in &threaded_rows {
-                        let msg = &self.messages[row.msg_index];
-                        let is_selected = self.selected_id.as_deref() == Some(&msg.id);
-                        let is_reply = row.depth >= 1;
-                        let is_collapsed =
-                            row.is_thread_root && self.collapsed_threads.contains(&msg.id);
-                        let show_unread_dot =
-                            !msg.is_read || (is_collapsed && row.has_unread_descendant);
-                        let row_bg = if is_selected {
+                    let pills = [
+                        (
+                            ListFilterPill::All,
+                            match self.lang {
+                                Lang::En => "All",
+                                Lang::Vi => "Tất cả",
+                            },
+                        ),
+                        (
+                            ListFilterPill::Unread,
+                            match self.lang {
+                                Lang::En => "Unread",
+                                Lang::Vi => "Chưa đọc",
+                            },
+                        ),
+                        (
+                            ListFilterPill::Attachments,
+                            match self.lang {
+                                Lang::En => "Attachments",
+                                Lang::Vi => "Đính kèm",
+                            },
+                        ),
+                    ];
+                    for (pill, label) in pills {
+                        let active = self.list_pill == pill;
+                        let bg = if active {
                             t.primary_tint
                         } else {
-                            t.surface
+                            t.surface_sidebar
                         };
-                        let accent_bar_color = if is_selected {
-                            t.primary
-                        } else {
-                            t.surface
-                        };
-                        let secondary_color = if is_selected {
+                        let border = if active { t.primary } else { t.outline };
+                        let fg = if active {
                             t.on_primary_tint
                         } else {
                             t.on_surface_muted
                         };
-
-                        let min_row_h = if is_reply { 58.0 } else { 76.0 };
-                        let row_py = if is_reply { 8.0 } else { MD };
-                        let indent_px = (row.depth.min(4) as f32) * 14.0;
-                        let mut chevron_clicked = false;
-
-                        let ((), resp) = ui.key(&msg.id, |ui| {
-                            ui.container(Style::row().w_fill().bg(row_bg).min_h(min_row_h))
-                                .hover(|s| {
-                                    if is_selected {
-                                        s.bg(t.primary_tint)
-                                    } else {
-                                        s.bg(t.surface_hover)
-                                    }
-                                })
-                                .children_with_response(|ui| {
-                                    // 2px active left indicator bar
-                                    ui.container(
-                                        Style::column()
-                                            .w(2.0)
-                                            .h_fill()
-                                            .bg(accent_bar_color),
-                                    );
-
-                                    if indent_px > 0.0 {
-                                        ui.container(
-                                            Style::row()
-                                                .w(indent_px)
-                                                .h_fill()
-                                                .justify_end(),
-                                        )
-                                        .children(|ui| {
-                                            ui.container(
-                                                Style::column()
-                                                    .w(1.0)
-                                                    .h_fill()
-                                                    .bg(t.outline),
-                                            );
-                                        });
-                                    }
-
-                                    ui.container(
-                                        Style::column()
-                                            .w_fill()
-                                            .px(LG)
-                                            .py(row_py)
-                                            .gap(XS),
-                                    )
-                                    .children(|ui| {
-                                        // Top row: chevron + unread dot + sender + draft/count badges + timestamp
-                                        ui.row()
-                                            .w_fill()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(SM)
-                                            .children(|ui| {
-                                                ui.row().items_center().gap(SM).children(|ui| {
-                                                    if row.is_thread_root && row.child_count > 0 {
-                                                        let chev_icon = if is_collapsed {
-                                                            IconName::ChevronRight
-                                                        } else {
-                                                            IconName::ChevronDown
-                                                        };
-                                                        if ui
-                                                            .button("")
-                                                            .icon(chev_icon)
-                                                            .icon_only()
-                                                            .ghost()
-                                                            .small()
-                                                            .tooltip("Toggle thread")
-                                                            .clicked()
-                                                        {
-                                                            chevron_clicked = true;
-                                                        }
-                                                    }
-                                                    if show_unread_dot {
-                                                        ui.container(
-                                                            Style::row()
-                                                                .size(7.0, 7.0)
-                                                                .rounded(RADIUS_FULL)
-                                                                .bg(t.primary),
-                                                        );
-                                                    }
-                                                    let sender_name = short_sender(&msg.from_addr);
-                                                    let sender_el = ui
-                                                        .text(sender_name)
-                                                        .text_size(TITLE_SM)
-                                                        .truncate();
-                                                    if !msg.is_read {
-                                                        sender_el.font_semibold();
-                                                    } else {
-                                                        sender_el.font_medium();
-                                                    }
-                                                    if is_collapsed && row.child_count > 0 {
-                                                        ui.container(
-                                                            Style::row()
-                                                                .bg(t.surface_sidebar)
-                                                                .border(1.0, t.outline)
-                                                                .rounded(RADIUS_FULL)
-                                                                .px(5.0)
-                                                                .py(1.0)
-                                                                .items_center(),
-                                                        )
-                                                        .children(|ui| {
-                                                            ui.text((row.child_count + 1).to_string())
-                                                                .text_size(11.0)
-                                                                .font_semibold()
-                                                                .text_color(secondary_color)
-                                                                .tabular_nums(true);
-                                                        });
-                                                    }
-                                                    if self.drafts.contains_key(&msg.id) {
-                                                        let draft_label = match self.lang {
-                                                            Lang::En => "Draft",
-                                                            Lang::Vi => "Nháp",
-                                                        };
-                                                        ui.container(
-                                                            Style::row()
-                                                                .bg(t.primary_tint)
-                                                                .border(1.0, t.primary)
-                                                                .rounded(4.0)
-                                                                .px(5.0)
-                                                                .py(1.0)
-                                                                .items_center(),
-                                                        )
-                                                        .children(|ui| {
-                                                            ui.text(draft_label)
-                                                                .text_size(11.0)
-                                                                .font_semibold()
-                                                                .text_color(t.primary);
-                                                        });
-                                                    }
-                                                });
-                                                ui.text(format_short_date(msg.date_ts, self.lang))
-                                                    .text_size(LABEL_SM)
-                                                    .text_color(secondary_color)
-                                                    .tabular_nums(true);
-                                            });
-
-                                        // Subject + attachment icon
-                                        ui.row()
-                                            .w_fill()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(SM)
-                                            .children(|ui| {
-                                                let subj_el = ui
-                                                    .text(&msg.subject)
-                                                    .text_size(LABEL_MD)
-                                                    .truncate();
-                                                if msg.is_read && !is_selected {
-                                                    subj_el.muted();
-                                                } else {
-                                                    subj_el.font_medium();
-                                                }
-                                                if msg.has_attachments {
-                                                    ui.icon(IconName::Paperclip)
-                                                        .size(13)
-                                                        .text_color(secondary_color);
-                                                }
-                                            });
-
-                                        if !is_reply {
-                                            ui.text(clean_snippet_text(&msg.snippet))
-                                                .text_size(BODY_SM)
-                                                .text_color(secondary_color)
-                                                .truncate();
-                                        }
-                                    });
-                                })
-                        });
-
-                        if chevron_clicked {
-                            toggled_thread = Some(msg.id.clone());
-                        } else if (resp.pressed() || resp.clicked()) && !is_selected {
-                            newly_selected = Some(msg.id.clone());
+                        let ((), resp) = ui
+                            .container(
+                                Style::row()
+                                    .bg(bg)
+                                    .border(1.0, border)
+                                    .rounded(RADIUS_FULL)
+                                    .px(10.0)
+                                    .py(3.0)
+                                    .items_center(),
+                            )
+                            .hover(|s| {
+                                if active {
+                                    s.bg(t.primary_tint)
+                                } else {
+                                    s.bg(t.surface_hover)
+                                }
+                            })
+                            .children_with_response(|ui| {
+                                let el = ui.text(label).text_size(LABEL_SM).text_color(fg);
+                                if active {
+                                    el.font_semibold();
+                                } else {
+                                    el.font_medium();
+                                }
+                            });
+                        if resp.clicked() && !active {
+                            next_pill = Some(pill);
                         }
-
-                        ui.separator();
                     }
                 });
+            }
 
-            if let Some(root_id) = toggled_thread {
-                if !self.collapsed_threads.remove(&root_id) {
-                    self.collapsed_threads.insert(root_id);
+            ui.separator();
+
+            if is_drafts_view {
+                let mut draft_list: Vec<Draft> = self.drafts.values().cloned().collect();
+                draft_list.sort_by(|a, b| b.updated_ts.cmp(&a.updated_ts));
+
+                if draft_list.is_empty() {
+                    let empty_msg = match self.lang {
+                        Lang::En => "No drafts saved",
+                        Lang::Vi => "Chưa có thư nháp",
+                    };
+                    ui.container(Style::column().fill().items_center().justify_center().p(XL))
+                        .children(|ui| {
+                            ui.text(empty_msg).text_size(BODY_SM).muted();
+                        });
+                } else {
+                    ui.scroll()
+                        .h_fill()
+                        .w_fill()
+                        .scrollbar(Scrollbar::Hover)
+                        .children(|ui| {
+                            for draft in &draft_list {
+                                let to_disp = if draft.to_addrs.trim().is_empty() {
+                                    match self.lang {
+                                        Lang::En => "(No recipient)".to_string(),
+                                        Lang::Vi => "(Chưa có người nhận)".to_string(),
+                                    }
+                                } else {
+                                    format!("To: {}", draft.to_addrs)
+                                };
+                                let subj_disp = if draft.subject.trim().is_empty() {
+                                    match self.lang {
+                                        Lang::En => "(No subject)".to_string(),
+                                        Lang::Vi => "(Không có tiêu đề)".to_string(),
+                                    }
+                                } else {
+                                    draft.subject.clone()
+                                };
+                                let ((), resp) = ui.key(&draft.id, |ui| {
+                                    ui.container(
+                                        Style::column()
+                                            .w_fill()
+                                            .bg(t.surface)
+                                            .px(LG)
+                                            .py(MD)
+                                            .gap(XS),
+                                    )
+                                    .hover(|s| s.bg(t.surface_hover))
+                                    .children_with_response(|ui| {
+                                        ui.row()
+                                            .w_fill()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(SM)
+                                            .children(|ui| {
+                                                ui.text(to_disp)
+                                                    .text_size(TITLE_SM)
+                                                    .font_semibold()
+                                                    .truncate();
+                                                ui.text(format_short_date(
+                                                    draft.updated_ts,
+                                                    self.lang,
+                                                ))
+                                                .text_size(LABEL_SM)
+                                                .muted()
+                                                .tabular_nums(true);
+                                            });
+                                        ui.text(subj_disp)
+                                            .text_size(LABEL_MD)
+                                            .font_medium()
+                                            .truncate();
+                                        ui.text(clean_snippet_text(&draft.body))
+                                            .text_size(BODY_SM)
+                                            .muted()
+                                            .truncate();
+                                    })
+                                });
+                                if resp.clicked() {
+                                    open_draft = Some(draft.clone());
+                                }
+                                ui.separator();
+                            }
+                        });
                 }
-                ui.request_repaint();
-            } else if let Some(msg_id) = newly_selected {
-                self.select_message_by_id(msg_id);
-                ui.request_repaint();
+            } else {
+                if visible_indices.is_empty() {
+                    let empty_msg = match self.lang {
+                        Lang::En => "No messages found",
+                        Lang::Vi => "Không có thư nào",
+                    };
+                    ui.container(Style::column().fill().items_center().justify_center().p(XL))
+                        .children(|ui| {
+                            ui.text(empty_msg).text_size(BODY_SM).muted();
+                        });
+                } else {
+                    let threaded_rows = build_threaded_rows(
+                        &self.messages,
+                        &visible_indices,
+                        &self.collapsed_threads,
+                    );
+
+                    if !search_resp.focused() && !threaded_rows.is_empty() {
+                        let step = if ui.take_key(Key::Down) {
+                            Some(1isize)
+                        } else if ui.take_key(Key::Up) {
+                            Some(-1isize)
+                        } else {
+                            None
+                        };
+                        if let Some(delta) = step {
+                            let cur_pos = self
+                                .selected_id
+                                .as_deref()
+                                .and_then(|sel| {
+                                    threaded_rows
+                                        .iter()
+                                        .position(|r| self.messages[r.msg_index].id == sel)
+                                })
+                                .unwrap_or(0);
+                            let next_pos = (cur_pos as isize + delta)
+                                .clamp(0, (threaded_rows.len() - 1) as isize)
+                                as usize;
+                            let next_id =
+                                self.messages[threaded_rows[next_pos].msg_index].id.clone();
+                            if self.selected_id.as_deref() != Some(next_id.as_str()) {
+                                self.select_message_by_id(next_id);
+                                ui.request_repaint();
+                            }
+                        }
+                    }
+
+                    let mut newly_selected: Option<String> = None;
+                    let mut toggled_thread: Option<String> = None;
+                    ui.scroll()
+                        .h_fill()
+                        .w_fill()
+                        .scrollbar(Scrollbar::Hover)
+                        .children(|ui| {
+                            for row in &threaded_rows {
+                                let msg = &self.messages[row.msg_index];
+                                let is_selected = self.selected_id.as_deref() == Some(&msg.id);
+                                let is_reply = row.depth >= 1;
+                                let is_collapsed = row.is_thread_root
+                                    && self.collapsed_threads.contains(&msg.id);
+                                let show_unread_dot =
+                                    !msg.is_read || (is_collapsed && row.has_unread_descendant);
+                                let row_bg = if is_selected {
+                                    t.primary_tint
+                                } else {
+                                    t.surface
+                                };
+                                let accent_bar_color = if is_selected {
+                                    t.primary
+                                } else {
+                                    t.surface
+                                };
+                                let secondary_color = if is_selected {
+                                    t.on_primary_tint
+                                } else {
+                                    t.on_surface_muted
+                                };
+
+                                let min_row_h = if is_reply { 60.0 } else { 80.0 };
+                                let row_py = if is_reply { 8.0 } else { MD };
+                                let indent_px = (row.depth.min(4) as f32) * 14.0;
+                                let mut chevron_clicked = false;
+                                let mut star_clicked = false;
+
+                                let ((), resp) = ui.key(&msg.id, |ui| {
+                                    ui.container(
+                                        Style::row().w_fill().bg(row_bg).min_h(min_row_h),
+                                    )
+                                    .hover(|s| {
+                                        if is_selected {
+                                            s.bg(t.primary_tint)
+                                        } else {
+                                            s.bg(t.surface_hover)
+                                        }
+                                    })
+                                    .children_with_response(|ui| {
+                                        // 2px active left indicator bar
+                                        ui.container(
+                                            Style::column()
+                                                .w(2.0)
+                                                .h_fill()
+                                                .bg(accent_bar_color),
+                                        );
+
+                                        if indent_px > 0.0 {
+                                            ui.container(
+                                                Style::row()
+                                                    .w(indent_px)
+                                                    .h_fill()
+                                                    .justify_end(),
+                                            )
+                                            .children(|ui| {
+                                                ui.container(
+                                                    Style::column()
+                                                        .w(1.0)
+                                                        .h_fill()
+                                                        .bg(t.outline),
+                                                );
+                                            });
+                                        }
+
+                                        ui.container(
+                                            Style::column()
+                                                .w_fill()
+                                                .px(LG)
+                                                .py(row_py)
+                                                .gap(XS),
+                                        )
+                                        .children(|ui| {
+                                            // Top row: chevron + unread dot + sender + badges + star + timestamp
+                                            ui.row()
+                                                .w_fill()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(SM)
+                                                .children(|ui| {
+                                                    ui.row()
+                                                        .items_center()
+                                                        .gap(6.0)
+                                                        .children(|ui| {
+                                                            if row.is_thread_root
+                                                                && row.child_count > 0
+                                                            {
+                                                                let chev_icon = if is_collapsed {
+                                                                    IconName::ChevronRight
+                                                                } else {
+                                                                    IconName::ChevronDown
+                                                                };
+                                                                if ui
+                                                                    .button("")
+                                                                    .icon(chev_icon)
+                                                                    .icon_only()
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .tooltip("Toggle thread")
+                                                                    .clicked()
+                                                                {
+                                                                    chevron_clicked = true;
+                                                                }
+                                                            }
+                                                            if show_unread_dot {
+                                                                ui.container(
+                                                                    Style::row()
+                                                                        .size(7.0, 7.0)
+                                                                        .rounded(RADIUS_FULL)
+                                                                        .bg(t.primary),
+                                                                );
+                                                            }
+                                                            let sender_text = if is_sent_view {
+                                                                format!(
+                                                                    "To: {}",
+                                                                    short_sender(&msg.to_addr)
+                                                                )
+                                                            } else {
+                                                                short_sender(&msg.from_addr)
+                                                                    .to_string()
+                                                            };
+                                                            let sender_el = ui
+                                                                .text(sender_text)
+                                                                .text_size(TITLE_SM)
+                                                                .truncate();
+                                                            if !msg.is_read {
+                                                                sender_el.font_semibold();
+                                                            } else {
+                                                                sender_el.font_medium();
+                                                            }
+                                                            if is_collapsed && row.child_count > 0 {
+                                                                ui.container(
+                                                                    Style::row()
+                                                                        .bg(t.surface_sidebar)
+                                                                        .border(1.0, t.outline)
+                                                                        .rounded(RADIUS_FULL)
+                                                                        .px(5.0)
+                                                                        .py(1.0)
+                                                                        .items_center(),
+                                                                )
+                                                                .children(|ui| {
+                                                                    ui.text(
+                                                                        (row.child_count + 1)
+                                                                            .to_string(),
+                                                                    )
+                                                                    .text_size(11.0)
+                                                                    .font_semibold()
+                                                                    .text_color(secondary_color)
+                                                                    .tabular_nums(true);
+                                                                });
+                                                            }
+                                                            if self.drafts.contains_key(&msg.id) {
+                                                                let draft_label = match self.lang {
+                                                                    Lang::En => "Draft",
+                                                                    Lang::Vi => "Nháp",
+                                                                };
+                                                                ui.container(
+                                                                    Style::row()
+                                                                        .bg(t.primary_tint)
+                                                                        .border(1.0, t.primary)
+                                                                        .rounded(4.0)
+                                                                        .px(5.0)
+                                                                        .py(1.0)
+                                                                        .items_center(),
+                                                                )
+                                                                .children(|ui| {
+                                                                    ui.text(draft_label)
+                                                                        .text_size(11.0)
+                                                                        .font_semibold()
+                                                                        .text_color(t.primary);
+                                                                });
+                                                            }
+                                                        });
+
+                                                    ui.row()
+                                                        .items_center()
+                                                        .gap(XS)
+                                                        .children(|ui| {
+                                                            let star_tip = if msg.is_starred {
+                                                                match self.lang {
+                                                                    Lang::En => "Unstar",
+                                                                    Lang::Vi => "Bỏ sao",
+                                                                }
+                                                            } else {
+                                                                match self.lang {
+                                                                    Lang::En => "Star",
+                                                                    Lang::Vi => "Gắn sao",
+                                                                }
+                                                            };
+                                                            let star_btn = ui
+                                                                .button("")
+                                                                .icon(IconName::Star)
+                                                                .icon_only()
+                                                                .tooltip(star_tip)
+                                                                .small();
+                                                            let star_clicked_now = if msg.is_starred {
+                                                                star_btn.outline().clicked()
+                                                            } else {
+                                                                star_btn.ghost().clicked()
+                                                            };
+                                                            if star_clicked_now {
+                                                                star_clicked = true;
+                                                            }
+
+                                                            ui.text(format_short_date(
+                                                                msg.date_ts,
+                                                                self.lang,
+                                                            ))
+                                                            .text_size(LABEL_SM)
+                                                            .text_color(secondary_color)
+                                                            .tabular_nums(true);
+                                                        });
+                                                });
+
+                                            // Subject + attachment icon
+                                            ui.row()
+                                                .w_fill()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(SM)
+                                                .children(|ui| {
+                                                    let subj_el = ui
+                                                        .text(&msg.subject)
+                                                        .text_size(LABEL_MD)
+                                                        .truncate();
+                                                    if msg.is_read && !is_selected {
+                                                        subj_el.muted();
+                                                    } else {
+                                                        subj_el.font_medium();
+                                                    }
+                                                    if msg.has_attachments {
+                                                        ui.icon(IconName::Paperclip)
+                                                            .size(13)
+                                                            .text_color(secondary_color);
+                                                    }
+                                                });
+
+                                            if !is_reply {
+                                                ui.text(clean_snippet_text(&msg.snippet))
+                                                    .text_size(BODY_SM)
+                                                    .text_color(secondary_color)
+                                                    .truncate();
+                                            }
+
+                                            // Colored mini label pills
+                                            if !msg.label_ids.is_empty() {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .gap(XS)
+                                                    .flex_wrap()
+                                                    .children(|ui| {
+                                                        for lid in &msg.label_ids {
+                                                            if let Some(lbl) = self
+                                                                .labels
+                                                                .iter()
+                                                                .find(|l| &l.id == lid)
+                                                            {
+                                                                let base =
+                                                                    parse_hex_color(&lbl.color_hex);
+                                                                let (bg_tint, fg_col) =
+                                                                    t.label_tint(base);
+                                                                ui.container(
+                                                                    Style::row()
+                                                                        .bg(bg_tint)
+                                                                        .border(1.0, base.alpha(0.35))
+                                                                        .rounded(RADIUS_SM)
+                                                                        .px(5.0)
+                                                                        .py(1.0)
+                                                                        .items_center(),
+                                                                )
+                                                                .children(|ui| {
+                                                                    ui.text(&lbl.name)
+                                                                        .text_size(10.0)
+                                                                        .font_semibold()
+                                                                        .text_color(fg_col);
+                                                                });
+                                                            }
+                                                        }
+                                                    });
+                                            }
+                                        });
+                                    })
+                                });
+
+                                if chevron_clicked {
+                                    toggled_thread = Some(msg.id.clone());
+                                } else if star_clicked {
+                                    toggle_star = Some((msg.id.clone(), !msg.is_starred));
+                                } else if (resp.pressed() || resp.clicked()) && !is_selected {
+                                    newly_selected = Some(msg.id.clone());
+                                }
+
+                                ui.separator();
+                            }
+                        });
+
+                    if let Some(root_id) = toggled_thread {
+                        if !self.collapsed_threads.remove(&root_id) {
+                            self.collapsed_threads.insert(root_id);
+                        }
+                        ui.request_repaint();
+                    } else if let Some(msg_id) = newly_selected {
+                        self.select_message_by_id(msg_id);
+                        ui.request_repaint();
+                    }
+                }
             }
         });
+
+        if let Some(pill) = next_pill {
+            self.list_pill = pill;
+            self.dispatch_current_filter();
+        }
+        if do_empty_trash {
+            self.send_cmd(AppCommand::EmptyTrash);
+        }
+        if let Some((msg_id, is_starred)) = toggle_star {
+            if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+                m.is_starred = is_starred;
+            }
+            self.send_cmd(AppCommand::SetStarred {
+                message_id: msg_id,
+                is_starred,
+            });
+        }
+        if let Some(draft) = open_draft {
+            if let Some(ref reply_id) = draft.reply_to_message_id {
+                if self.messages.iter().any(|m| &m.id == reply_id) {
+                    self.select_message_by_id(reply_id.clone());
+                } else {
+                    self.open_draft_in_modal(&draft);
+                }
+            } else {
+                self.open_draft_in_modal(&draft);
+            }
+        }
     }
 
     fn render_reading_pane(&mut self, ui: &mut Ui<'_>, pane_w: f32, pane_h: f32) {
         let t = self.theme;
         let content_w = (pane_w - 64.0).max(160.0);
+        let mut set_read_cmd: Option<(String, bool)> = None;
+        let mut set_star_cmd: Option<(String, bool)> = None;
+        let mut move_folder_cmd: Option<(String, String)> = None;
+        let mut set_labels_cmd: Option<(String, Vec<String>)> = None;
+        let mut delete_perm_cmd: Option<String> = None;
+        let mut create_rule_sender: Option<String> = None;
+        let mut open_att_cmd: Option<(String, usize)> = None;
+        let mut save_att_req: Option<(String, usize, String)> = None;
+
         ui.container(Style::column().w(pane_w).h(pane_h).bg(t.surface).overflow_hidden()).children(|ui| {
         let Some(view) = self.selected_view.clone() else {
                 let empty_msg = match self.lang {
@@ -1234,6 +2168,7 @@ impl SnapMailApp {
                 return;
             };
             let detail = &view.detail;
+            let msg_id = detail.header.id.clone();
 
             // Top toolbar (48px height, aligned with Search bar)
             ui.container(
@@ -1242,7 +2177,8 @@ impl SnapMailApp {
                     .h(48.0)
                     .px(XL)
                     .items_center()
-                    .justify_between(),
+                    .justify_between()
+                    .gap(SM),
             )
             .children(|ui| {
                 ui.row().items_center().gap(SM).children(|ui| {
@@ -1255,7 +2191,7 @@ impl SnapMailApp {
                             .py(XS),
                     )
                     .children(|ui| {
-                        ui.text(self.nav_label(self.active_filter))
+                        ui.text(self.active_nav_title())
                             .text_size(LABEL_SM)
                             .font_medium()
                             .muted();
@@ -1273,11 +2209,11 @@ impl SnapMailApp {
                         .text_color(read_color);
                 });
 
-                ui.row().items_center().gap(SM).children(|ui| {
+                ui.row().items_center().gap(XS).children(|ui| {
                     let active_mode = self
                         .composer
                         .as_ref()
-                        .filter(|c| c.reply_to_message_id == detail.header.id)
+                        .filter(|c| c.reply_to_message_id == msg_id)
                         .map(|c| c.mode);
 
                     let reply_label = match self.lang {
@@ -1324,6 +2260,278 @@ impl SnapMailApp {
                         self.open_composer(ComposerMode::Forward);
                     }
 
+                    ui.container(Style::column().w(1.0).h(16.0).bg(t.outline));
+
+                    // Mark Read / Unread
+                    let read_tip = if detail.header.is_read {
+                        match self.lang {
+                            Lang::En => "Mark as unread",
+                            Lang::Vi => "Đánh dấu chưa đọc",
+                        }
+                    } else {
+                        match self.lang {
+                            Lang::En => "Mark as read",
+                            Lang::Vi => "Đánh dấu đã đọc",
+                        }
+                    };
+                    let read_icon = if detail.header.is_read {
+                        IconName::EyeOff
+                    } else {
+                        IconName::Eye
+                    };
+                    if ui
+                        .button("")
+                        .icon(read_icon)
+                        .icon_only()
+                        .tooltip(read_tip)
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        set_read_cmd = Some((msg_id.clone(), !detail.header.is_read));
+                    }
+
+                    // Star / Unstar
+                    let star_tip = if detail.header.is_starred {
+                        match self.lang {
+                            Lang::En => "Unstar",
+                            Lang::Vi => "Bỏ gắn sao",
+                        }
+                    } else {
+                        match self.lang {
+                            Lang::En => "Star message",
+                            Lang::Vi => "Gắn sao",
+                        }
+                    };
+                    let star_btn = ui
+                        .button("")
+                        .icon(IconName::Star)
+                        .icon_only()
+                        .tooltip(star_tip)
+                        .small();
+                    if if detail.header.is_starred {
+                        star_btn.outline().clicked()
+                    } else {
+                        star_btn.ghost().clicked()
+                    } {
+                        set_star_cmd = Some((msg_id.clone(), !detail.header.is_starred));
+                    }
+
+                    // Labels popover
+                    let labels_tip = match self.lang {
+                        Lang::En => "Labels",
+                        Lang::Vi => "Nhãn",
+                    };
+                    let labels_resp = ui
+                        .button("")
+                        .icon(IconName::Tag)
+                        .icon_only()
+                        .tooltip(labels_tip)
+                        .ghost()
+                        .small()
+                        .response();
+                    let current_labels = detail.header.label_ids.clone();
+                    let all_labels = self.labels.clone();
+                    ui.popover(&labels_resp)
+                        .side(Side::Bottom)
+                        .align(Align::End)
+                        .w(210.0)
+                        .children(|ui| {
+                            if all_labels.is_empty() {
+                                let no_lbl = match self.lang {
+                                    Lang::En => "No labels yet",
+                                    Lang::Vi => "Chưa có nhãn",
+                                };
+                                ui.text(no_lbl).text_size(LABEL_SM).muted();
+                            } else {
+                                ui.column().w_fill().gap(XS).children(|ui| {
+                                    for lbl in &all_labels {
+                                        let has_lbl = current_labels.contains(&lbl.id);
+                                        let dot = parse_hex_color(&lbl.color_hex);
+                                        let ((), row_resp) = ui
+                                            .container(
+                                                Style::row()
+                                                    .w_fill()
+                                                    .rounded(RADIUS_SM)
+                                                    .px(SM)
+                                                    .py(5.0)
+                                                    .items_center()
+                                                    .justify_between(),
+                                            )
+                                            .hover(|s| s.bg(t.surface_hover))
+                                            .children_with_response(|ui| {
+                                                ui.row().items_center().gap(SM).children(|ui| {
+                                                    ui.container(
+                                                        Style::row()
+                                                            .size(8.0, 8.0)
+                                                            .rounded(RADIUS_FULL)
+                                                            .bg(dot),
+                                                    );
+                                                    ui.text(&lbl.name).text_size(LABEL_SM);
+                                                });
+                                                if has_lbl {
+                                                    ui.icon(IconName::Check)
+                                                        .size(13)
+                                                        .text_color(t.primary);
+                                                }
+                                            });
+                                        if row_resp.clicked() {
+                                            let mut next = current_labels.clone();
+                                            if has_lbl {
+                                                next.retain(|id| id != &lbl.id);
+                                            } else {
+                                                next.push(lbl.id.clone());
+                                            }
+                                            set_labels_cmd = Some((msg_id.clone(), next));
+                                        }
+                                    }
+                                });
+                            }
+                        });
+
+                    // Move to Folder popover
+                    let move_tip = match self.lang {
+                        Lang::En => "Move to folder",
+                        Lang::Vi => "Chuyển vào thư mục",
+                    };
+                    let move_resp = ui
+                        .button("")
+                        .icon(IconName::Folder)
+                        .icon_only()
+                        .tooltip(move_tip)
+                        .ghost()
+                        .small()
+                        .response();
+                    let move_targets: Vec<(String, String)> = {
+                        let mut list = vec![
+                            (
+                                FOLDER_INBOX.to_string(),
+                                self.system_folder_label(FOLDER_INBOX).to_string(),
+                            ),
+                            (
+                                FOLDER_ARCHIVE.to_string(),
+                                self.system_folder_label(FOLDER_ARCHIVE).to_string(),
+                            ),
+                            (
+                                FOLDER_TRASH.to_string(),
+                                self.system_folder_label(FOLDER_TRASH).to_string(),
+                            ),
+                        ];
+                        for f in &self.folders {
+                            if !f.is_system {
+                                list.push((f.slug.clone(), f.name.clone()));
+                            }
+                        }
+                        list
+                    };
+                    let current_folder = detail.header.folder.clone();
+                    let mut close_move_pop = false;
+                    ui.popover(&move_resp)
+                        .side(Side::Bottom)
+                        .align(Align::End)
+                        .w(210.0)
+                        .children(|ui| {
+                            ui.column().w_fill().gap(XS).children(|ui| {
+                                for (slug, name) in &move_targets {
+                                    let is_cur = &current_folder == slug;
+                                    let ((), row_resp) = ui
+                                        .container(
+                                            Style::row()
+                                                .w_fill()
+                                                .rounded(RADIUS_SM)
+                                                .px(SM)
+                                                .py(5.0)
+                                                .items_center()
+                                                .justify_between(),
+                                        )
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .children_with_response(|ui| {
+                                            ui.row().items_center().gap(SM).children(|ui| {
+                                                ui.icon(IconName::Folder)
+                                                    .size(13)
+                                                    .text_color(t.on_surface_muted);
+                                                ui.text(name).text_size(LABEL_SM);
+                                            });
+                                            if is_cur {
+                                                ui.icon(IconName::Check)
+                                                    .size(13)
+                                                    .text_color(t.primary);
+                                            }
+                                        });
+                                    if row_resp.clicked() && !is_cur {
+                                        move_folder_cmd = Some((msg_id.clone(), slug.clone()));
+                                        close_move_pop = true;
+                                    }
+                                }
+                            });
+                        });
+                    if close_move_pop {
+                        ui.close_popover();
+                    }
+
+                    // Create Filter Rule
+                    let rule_tip = match self.lang {
+                        Lang::En => "Create filter rule from sender",
+                        Lang::Vi => "Tạo quy tắc lọc từ người gửi",
+                    };
+                    if ui
+                        .button("")
+                        .icon(IconName::Filter)
+                        .icon_only()
+                        .tooltip(rule_tip)
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        create_rule_sender = Some(simplify_sender_addr(&detail.header.from_addr));
+                    }
+
+                    // Archive
+                    let archive_tip = match self.lang {
+                        Lang::En => "Archive",
+                        Lang::Vi => "Lưu trữ",
+                    };
+                    if ui
+                        .button("")
+                        .icon(IconName::Archive)
+                        .icon_only()
+                        .tooltip(archive_tip)
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        move_folder_cmd = Some((msg_id.clone(), FOLDER_ARCHIVE.to_string()));
+                    }
+
+                    // Trash / Delete Permanently
+                    let in_trash = detail.header.folder == FOLDER_TRASH;
+                    let trash_tip = if in_trash {
+                        match self.lang {
+                            Lang::En => "Delete permanently",
+                            Lang::Vi => "Xóa vĩnh viễn",
+                        }
+                    } else {
+                        match self.lang {
+                            Lang::En => "Move to Trash",
+                            Lang::Vi => "Chuyển vào thùng rác",
+                        }
+                    };
+                    if ui
+                        .button("")
+                        .icon(IconName::Trash)
+                        .icon_only()
+                        .tooltip(trash_tip)
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        if in_trash {
+                            delete_perm_cmd = Some(msg_id.clone());
+                        } else {
+                            move_folder_cmd = Some((msg_id.clone(), FOLDER_TRASH.to_string()));
+                        }
+                    }
+
                     if detail.html_body.is_some() {
                         ui.container(Style::column().w(1.0).h(16.0).bg(t.outline));
                         let open_label = match self.lang {
@@ -1337,7 +2545,7 @@ impl SnapMailApp {
                             .small()
                             .clicked()
                         {
-                            self.send_cmd(AppCommand::OpenHtmlInBrowser(detail.header.id.clone()));
+                            self.send_cmd(AppCommand::OpenHtmlInBrowser(msg_id.clone()));
                         }
                     }
                 });
@@ -1353,21 +2561,17 @@ impl SnapMailApp {
 
             ui.separator();
 
-            // Scrollable message header + body
-            let att_bar_h = if detail.attachments.is_empty() {
-                0.0
-            } else {
-                56.0
-            };
+            // Scrollable message header + attachments strip + body
             let composer_h = if let Some(ref c) = self.composer {
                 222.0
                     + if c.show_cc { 34.0 } else { 0.0 }
                     + if c.show_bcc { 34.0 } else { 0.0 }
+                    + if !c.attachments.is_empty() { 40.0 } else { 0.0 }
                     + if c.show_quoted { 74.0 } else { 0.0 }
             } else {
                 0.0
             };
-            let scroll_h = (pane_h - 49.0 - att_bar_h - composer_h).max(100.0);
+            let scroll_h = (pane_h - 49.0 - composer_h).max(100.0);
             ui.scroll()
                 .h(scroll_h)
                 .w_fill()
@@ -1415,6 +2619,79 @@ impl SnapMailApp {
                                         .tabular_nums(true);
                                 });
                         });
+
+                        // Attachments Strip directly below email header
+                        if !detail.attachments.is_empty() {
+                            let open_att_tip = match self.lang {
+                                Lang::En => "Open attachment",
+                                Lang::Vi => "Mở tệp đính kèm",
+                            };
+                            let save_att_tip = match self.lang {
+                                Lang::En => "Save attachment",
+                                Lang::Vi => "Lưu tệp đính kèm",
+                            };
+                            ui.container(
+                                Style::row()
+                                    .w_fill()
+                                    .bg(t.surface_sidebar)
+                                    .border(1.0, t.outline)
+                                    .rounded(RADIUS_DEFAULT)
+                                    .p(SM)
+                                    .gap(SM)
+                                    .flex_wrap(),
+                            )
+                            .children(|ui| {
+                                for (idx, att) in detail.attachments.iter().enumerate() {
+                                    let name = att.filename.as_deref().unwrap_or("attachment.bin");
+                                    let size_label = format_attachment_size(att.size_bytes);
+                                    ui.container(
+                                        Style::row()
+                                            .bg(t.surface)
+                                            .border(1.0, t.outline)
+                                            .rounded(RADIUS_DEFAULT)
+                                            .px(10.0)
+                                            .py(5.0)
+                                            .gap(6.0)
+                                            .items_center(),
+                                    )
+                                    .children(|ui| {
+                                        ui.icon(IconName::Paperclip)
+                                            .size(13)
+                                            .text_color(t.on_surface_muted);
+                                        ui.text(name).text_size(LABEL_SM).font_medium();
+                                        ui.text(format!("· {size_label}"))
+                                            .text_size(MONO_SM)
+                                            .mono()
+                                            .muted()
+                                            .tabular_nums(true);
+
+                                        if ui
+                                            .button("")
+                                            .icon(IconName::FileOpen)
+                                            .icon_only()
+                                            .tooltip(open_att_tip)
+                                            .ghost()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            open_att_cmd = Some((msg_id.clone(), idx));
+                                        }
+                                        if ui
+                                            .button("")
+                                            .icon(IconName::Download)
+                                            .icon_only()
+                                            .tooltip(save_att_tip)
+                                            .ghost()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            save_att_req =
+                                                Some((msg_id.clone(), idx, name.to_string()));
+                                        }
+                                    });
+                                }
+                            });
+                        }
 
                         ui.separator();
 
@@ -1488,48 +2765,54 @@ impl SnapMailApp {
             if self.composer.is_some() {
                 self.render_reply_composer(ui, composer_h);
             }
-
-            // Bottom attachment bar
-            if !detail.attachments.is_empty() {
-                ui.separator();
-                ui.container(
-                    Style::row()
-                        .w_fill()
-                        .bg(t.surface_sidebar)
-                        .px(32.0)
-                        .py(MD)
-                        .gap(SM)
-                        .flex_wrap(),
-                )
-                .children(|ui| {
-                    for att in &detail.attachments {
-                        let name = att.filename.as_deref().unwrap_or("attachment.bin");
-                        let size_label = format_size(att.size_bytes);
-                        ui.container(
-                            Style::row()
-                                .bg(t.surface)
-                                .border(1.0, t.outline)
-                                .rounded(RADIUS_DEFAULT)
-                                .px(10.0)
-                                .py(6.0)
-                                .gap(6.0)
-                                .items_center(),
-                        )
-                        .children(|ui| {
-                            ui.icon(IconName::Paperclip)
-                                .size(13)
-                                .text_color(t.on_surface_muted);
-                            ui.text(name).text_size(LABEL_SM).font_medium();
-                            ui.text(size_label)
-                                .text_size(MONO_SM)
-                                .mono()
-                                .muted()
-                                .tabular_nums(true);
-                        });
-                    }
-                });
-            }
         });
+
+        if let Some((message_id, is_read)) = set_read_cmd {
+            if let Some(m) = self.messages.iter_mut().find(|m| m.id == message_id) {
+                m.is_read = is_read;
+            }
+            self.send_cmd(AppCommand::SetRead {
+                message_id,
+                is_read,
+            });
+        }
+        if let Some((message_id, is_starred)) = set_star_cmd {
+            if let Some(m) = self.messages.iter_mut().find(|m| m.id == message_id) {
+                m.is_starred = is_starred;
+            }
+            self.send_cmd(AppCommand::SetStarred {
+                message_id,
+                is_starred,
+            });
+        }
+        if let Some((message_id, label_ids)) = set_labels_cmd {
+            if let Some(m) = self.messages.iter_mut().find(|m| m.id == message_id) {
+                m.label_ids = label_ids.clone();
+            }
+            self.send_cmd(AppCommand::SetMessageLabels {
+                message_id,
+                label_ids,
+            });
+        }
+        if let Some((message_id, folder)) = move_folder_cmd {
+            self.send_cmd(AppCommand::MoveToFolder { message_id, folder });
+        }
+        if let Some(message_id) = delete_perm_cmd {
+            self.send_cmd(AppCommand::DeletePermanently(message_id));
+        }
+        if let Some(sender) = create_rule_sender {
+            self.pending_rule_for_sender = Some(sender);
+            self.pending_open_settings = Some(1);
+        }
+        if let Some((message_id, attachment_index)) = open_att_cmd {
+            self.send_cmd(AppCommand::OpenAttachment {
+                message_id,
+                attachment_index,
+            });
+        }
+        if let Some((message_id, idx, filename)) = save_att_req {
+            self.start_save_attachment(message_id, idx, filename, ui.waker());
+        }
     }
 
     fn render_reply_composer(&mut self, ui: &mut Ui<'_>, composer_h: f32) {
@@ -1540,6 +2823,8 @@ impl SnapMailApp {
         let mut do_send = false;
         let mut do_discard = false;
         let mut do_close = false;
+        let mut do_attach = false;
+        let mut remove_att_idx: Option<usize> = None;
 
         if ui.shortcut_pressed(Shortcut::new(Key::Enter).ctrl())
             || ui.shortcut_pressed(Shortcut::command(Key::Enter))
@@ -1579,6 +2864,14 @@ impl SnapMailApp {
             let send_label = match lang {
                 Lang::En => "Send",
                 Lang::Vi => "Gửi",
+            };
+            let attach_label = match lang {
+                Lang::En => "+ Attach",
+                Lang::Vi => "+ Đính kèm",
+            };
+            let remove_att_tip = match lang {
+                Lang::En => "Remove attachment",
+                Lang::Vi => "Xóa tệp đính kèm",
             };
 
             ui.container(Style::column().w_fill().h(composer_h).px(LG).pb(MD)).children(|ui| {
@@ -1742,6 +3035,56 @@ impl SnapMailApp {
                             }
                         });
 
+                    if !c.attachments.is_empty() {
+                        ui.separator();
+                        ui.container(
+                            Style::row()
+                                .w_fill()
+                                .bg(t.surface_sidebar)
+                                .px(MD)
+                                .py(4.0)
+                                .gap(6.0)
+                                .flex_wrap(),
+                        )
+                        .children(|ui| {
+                            for (idx, att) in c.attachments.iter().enumerate() {
+                                let size_str = format_attachment_size(att.bytes.len());
+                                ui.container(
+                                    Style::row()
+                                        .bg(t.surface)
+                                        .border(1.0, t.outline)
+                                        .rounded(RADIUS_SM)
+                                        .px(6.0)
+                                        .py(2.0)
+                                        .gap(4.0)
+                                        .items_center(),
+                                )
+                                .children(|ui| {
+                                    ui.icon(IconName::Paperclip)
+                                        .size(12)
+                                        .text_color(t.on_surface_muted);
+                                    ui.text(&att.filename).text_size(11.0).font_medium();
+                                    ui.text(format!("· {size_str}"))
+                                        .text_size(11.0)
+                                        .mono()
+                                        .muted()
+                                        .tabular_nums(true);
+                                    if ui
+                                        .button("")
+                                        .icon(IconName::Close)
+                                        .icon_only()
+                                        .tooltip(remove_att_tip)
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        remove_att_idx = Some(idx);
+                                    }
+                                });
+                            }
+                        });
+                    }
+
                     ui.separator();
 
                     // Footer bar (40px)
@@ -1757,21 +3100,33 @@ impl SnapMailApp {
                             .gap(SM),
                     )
                     .children(|ui| {
-                        let status_el = if let Some((is_err, ref msg)) = status {
-                            let color = if is_err {
-                                Color::hex(0xBA1A1A)
+                        ui.row().items_center().gap(SM).children(|ui| {
+                            if ui
+                                .button(attach_label)
+                                .icon(IconName::Paperclip)
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                do_attach = true;
+                            }
+
+                            let status_el = if let Some((is_err, ref msg)) = status {
+                                let color = if is_err {
+                                    Color::hex(0xBA1A1A)
+                                } else {
+                                    t.on_surface_muted
+                                };
+                                ui.text(msg).text_size(LABEL_SM).text_color(color)
                             } else {
-                                t.on_surface_muted
+                                let hint = match lang {
+                                    Lang::En => "Draft ready",
+                                    Lang::Vi => "Sẵn sàng soạn thư",
+                                };
+                                ui.text(hint).text_size(LABEL_SM).muted()
                             };
-                            ui.text(msg).text_size(LABEL_SM).text_color(color)
-                        } else {
-                            let hint = match lang {
-                                Lang::En => "Draft ready",
-                                Lang::Vi => "Sẵn sàng soạn thư",
-                            };
-                            ui.text(hint).text_size(LABEL_SM).muted()
-                        };
-                        status_el.tabular_nums(true);
+                            status_el.tabular_nums(true);
+                        });
 
                         ui.row().items_center().gap(SM).children(|ui| {
                             if ui
@@ -1800,9 +3155,17 @@ impl SnapMailApp {
                     });
                 });
             });
+
+            if let Some(idx) = remove_att_idx {
+                if idx < c.attachments.len() {
+                    c.attachments.remove(idx);
+                }
+            }
         }
 
-        if do_discard {
+        if do_attach {
+            self.start_pick_files(PickFilesTarget::InlineComposer, ui.waker());
+        } else if do_discard {
             self.discard_composer();
         } else if do_send {
             self.send_composer();
@@ -1810,6 +3173,106 @@ impl SnapMailApp {
             self.save_current_draft_if_nonempty();
             self.composer = None;
             self.composer_status = None;
+        }
+    }
+
+    fn handle_compose_modal(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut modal) = self.compose_modal.take() else {
+            return;
+        };
+        let action = render_compose_modal(
+            ui,
+            self.theme,
+            self.lang,
+            &self.account_email,
+            &mut modal,
+            self.is_sending,
+        );
+
+        match action {
+            ComposeModalAction::None => {
+                self.compose_modal = Some(modal);
+            }
+            ComposeModalAction::Close => {
+                if !modal.to_addrs.trim().is_empty()
+                    || !modal.subject.trim().is_empty()
+                    || !modal.body.trim().is_empty()
+                {
+                    let draft = Draft {
+                        id: modal.draft_id.clone().unwrap_or_default(),
+                        account_id: modal.account_id.clone(),
+                        reply_to_message_id: None,
+                        mode: "compose".to_string(),
+                        to_addrs: modal.to_addrs.clone(),
+                        cc_addrs: modal.cc_addrs.clone(),
+                        bcc_addrs: modal.bcc_addrs.clone(),
+                        subject: modal.subject.clone(),
+                        body: modal.body.clone(),
+                        updated_ts: Local::now().timestamp(),
+                    };
+                    self.send_cmd(AppCommand::SaveDraft(draft));
+                }
+            }
+            ComposeModalAction::SaveDraft => {
+                let draft = Draft {
+                    id: modal.draft_id.clone().unwrap_or_default(),
+                    account_id: modal.account_id.clone(),
+                    reply_to_message_id: None,
+                    mode: "compose".to_string(),
+                    to_addrs: modal.to_addrs.clone(),
+                    cc_addrs: modal.cc_addrs.clone(),
+                    bcc_addrs: modal.bcc_addrs.clone(),
+                    subject: modal.subject.clone(),
+                    body: modal.body.clone(),
+                    updated_ts: Local::now().timestamp(),
+                };
+                self.send_cmd(AppCommand::SaveDraft(draft));
+                self.compose_modal = Some(modal);
+            }
+            ComposeModalAction::Discard => {
+                if let Some(id) = modal.draft_id {
+                    self.drafts.retain(|_, d| d.id != id);
+                    self.send_cmd(AppCommand::DiscardDraft(id));
+                }
+            }
+            ComposeModalAction::PickFiles => {
+                self.compose_modal = Some(modal);
+                self.start_pick_files(PickFilesTarget::ComposeModal, ui.waker());
+            }
+            ComposeModalAction::Send => {
+                let to = split_addrs(&modal.to_addrs);
+                if to.is_empty() {
+                    let msg = match self.lang {
+                        Lang::En => "Please enter at least one recipient.".to_string(),
+                        Lang::Vi => "Vui lòng nhập ít nhất một người nhận.".to_string(),
+                    };
+                    modal.status = Some((true, msg));
+                    self.compose_modal = Some(modal);
+                    return;
+                }
+                let message = OutgoingMessage {
+                    from: self.account_email.clone(),
+                    to,
+                    cc: split_addrs(&modal.cc_addrs),
+                    bcc: split_addrs(&modal.bcc_addrs),
+                    subject: modal.subject.clone(),
+                    plain_body: modal.body.clone(),
+                    in_reply_to: None,
+                    references: None,
+                    attachments: modal.attachments.clone(),
+                };
+                self.is_sending = true;
+                modal.status = Some((
+                    false,
+                    match self.lang {
+                        Lang::En => "Sending...".to_string(),
+                        Lang::Vi => "Đang gửi...".to_string(),
+                    },
+                ));
+                let draft_id = modal.draft_id.clone();
+                self.compose_modal = Some(modal);
+                self.send_cmd(AppCommand::SendMessage { draft_id, message });
+            }
         }
     }
 }
@@ -1820,6 +3283,7 @@ impl App for SnapMailApp {
             self.worker = Some(WorkerHandle::spawn(app.waker()));
         }
         self.handle_events();
+        self.poll_file_dialogs();
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -1828,6 +3292,11 @@ impl App for SnapMailApp {
             ui.set_theme(self.theme.to_cpui_theme());
         }
         self.handle_events();
+        self.poll_file_dialogs();
+
+        for msg in self.pending_toasts.drain(..) {
+            ui.toast(msg);
+        }
 
         let (win_w, win_h) = ui.window_size();
         let body_h = (win_h - 41.0).max(100.0);
@@ -1844,6 +3313,9 @@ impl App for SnapMailApp {
                 self.render_reading_pane(ui, reading_pane_w, body_h);
             });
         });
+
+        self.handle_compose_modal(ui);
+        // SETTINGS_MODAL_HOOK
     }
 }
 
@@ -1910,16 +3382,6 @@ fn format_full_date(ts: i64, lang: Lang) -> String {
             }
         })
         .unwrap_or_else(|| "Unknown date".to_string())
-}
-
-fn format_size(bytes: usize) -> String {
-    if bytes >= 1_048_576 {
-        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
-    } else if bytes >= 1024 {
-        format!("{} KB", (bytes + 512) / 1024)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 fn render_paragraph_block(ui: &mut Ui<'_>, para: &RichParagraph, width: f32) {
@@ -2276,6 +3738,84 @@ fn render_rich_block_list(ui: &mut Ui<'_>, blocks: &[RichBlock], content_w: f32,
     }
 }
 
+fn sidebar_nav_row(
+    ui: &mut Ui<'_>,
+    t: Theme,
+    icon: IconName,
+    dot_color: Option<Color>,
+    label: &str,
+    badge: Option<usize>,
+    active: bool,
+) -> bool {
+    let row_bg = if active {
+        t.primary_tint
+    } else {
+        t.surface_sidebar
+    };
+    let text_color = if active {
+        t.on_primary_tint
+    } else {
+        t.on_surface_muted
+    };
+    let icon_color = if active {
+        t.primary
+    } else {
+        t.on_surface_muted
+    };
+
+    let ((), resp) = ui
+        .container(
+            Style::row()
+                .w_fill()
+                .bg(row_bg)
+                .rounded(RADIUS_DEFAULT)
+                .px(10.0)
+                .py(6.0)
+                .items_center()
+                .justify_between(),
+        )
+        .hover(|s| {
+            if active {
+                s.bg(t.primary_tint)
+            } else {
+                s.bg(t.surface_hover)
+            }
+        })
+        .children_with_response(|ui| {
+            ui.row().items_center().gap(SM).children(|ui| {
+                if let Some(dot) = dot_color {
+                    ui.container(
+                        Style::row()
+                            .size(8.0, 8.0)
+                            .rounded(RADIUS_FULL)
+                            .bg(dot),
+                    );
+                } else {
+                    ui.icon(icon).size(15).text_color(icon_color);
+                }
+                let lbl = ui
+                    .text(label)
+                    .text_size(LABEL_MD)
+                    .text_color(text_color)
+                    .truncate();
+                if active {
+                    lbl.font_semibold();
+                } else {
+                    lbl.font_medium();
+                }
+            });
+            if let Some(count) = badge {
+                ui.text(count.to_string())
+                    .text_size(LABEL_SM)
+                    .font_semibold()
+                    .text_color(t.primary)
+                    .tabular_nums(true);
+            }
+        });
+
+    resp.clicked()
+}
+
 fn format_hhmm(ts: i64) -> String {
     DateTime::from_timestamp(ts, 0)
         .map(|dt| dt.with_timezone(&Local).format("%H:%M").to_string())
@@ -2365,5 +3905,67 @@ mod tests {
                 (".".to_string(), None),
             ]
         );
+    }
+
+    #[test]
+    fn build_message_filter_maps_folders_labels_and_pills() {
+        let f_inbox = build_message_filter(
+            Some("acc1".into()),
+            &NavTarget::Folder(FOLDER_INBOX.into()),
+            ListFilterPill::Unread,
+            "invoice",
+        );
+        assert_eq!(f_inbox.folder.as_deref(), Some("inbox"));
+        assert!(f_inbox.unread_only);
+        assert!(!f_inbox.include_trash);
+        assert_eq!(f_inbox.query.as_deref(), Some("invoice"));
+
+        let f_trash = build_message_filter(
+            None,
+            &NavTarget::Folder(FOLDER_TRASH.into()),
+            ListFilterPill::All,
+            "",
+        );
+        assert_eq!(f_trash.folder.as_deref(), Some("trash"));
+        assert!(f_trash.include_trash);
+        assert!(f_trash.query.is_none());
+
+        let f_starred = build_message_filter(
+            None,
+            &NavTarget::Starred,
+            ListFilterPill::Attachments,
+            "  ",
+        );
+        assert!(f_starred.starred_only);
+        assert!(f_starred.with_attachments_only);
+        assert!(!f_starred.include_trash);
+        assert!(f_starred.folder.is_none());
+
+        let f_label = build_message_filter(
+            None,
+            &NavTarget::Label("lbl_vip".into()),
+            ListFilterPill::All,
+            "",
+        );
+        assert_eq!(f_label.label_id.as_deref(), Some("lbl_vip"));
+        assert!(!f_label.starred_only);
+    }
+
+    #[test]
+    fn parse_hex_color_and_label_tint_work_in_light_and_dark() {
+        let vip = parse_hex_color("#7C3AED");
+        assert_eq!(vip, crate::theme::LABEL_VIP);
+        let fallback = parse_hex_color("invalid");
+        assert_eq!(fallback, Color::hex(0x4F46E5));
+
+        let light = Theme::light();
+        let (bg_l, fg_l) = light.label_tint(vip);
+        assert_eq!(bg_l, crate::theme::LABEL_VIP_TINT);
+        assert_eq!(fg_l, crate::theme::ON_LABEL_VIP_TINT);
+
+        let dark = Theme::dark();
+        let (bg_d, fg_d) = dark.label_tint(vip);
+        assert_ne!(bg_d, bg_l);
+        assert_ne!(fg_d, fg_l);
     }
 }
