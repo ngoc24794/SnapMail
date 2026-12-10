@@ -1,3 +1,5 @@
+#[allow(dead_code)]
+mod settings_modal;
 mod theme;
 mod threading;
 mod ui;
