@@ -20,15 +20,22 @@ pub struct RichParagraph {
     pub lines: Vec<RichLine>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RichTableCell {
+    pub lines: Vec<Vec<RichSpan>>,
+    pub cids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RichTableRow {
     pub is_header: bool,
-    pub cells: Vec<Vec<RichSpan>>,
+    pub cells: Vec<RichTableCell>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RichTable {
     pub rows: Vec<RichTableRow>,
+    pub is_layout: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,18 +202,26 @@ fn render_html_to_blocks(html: &str) -> Vec<RichBlock> {
             HtmlSegment::Table(table_html) => {
                 if let Some(table) = parse_html_table(&table_html) {
                     let max_cols = table.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
-                    if max_cols >= 2 {
+                    let has_cids = table
+                        .rows
+                        .iter()
+                        .any(|r| r.cells.iter().any(|c| !c.cids.is_empty()));
+                    if max_cols >= 2 || has_cids {
                         blocks.push(RichBlock::Table(table));
                     } else {
                         for row in table.rows {
                             for cell in row.cells {
-                                if !cell.is_empty() {
+                                if !cell.lines.is_empty() {
                                     blocks.push(RichBlock::Paragraph(RichParagraph {
-                                        lines: vec![RichLine {
-                                            spans: cell,
-                                            is_bullet: false,
-                                            indent: 0,
-                                        }],
+                                        lines: cell
+                                            .lines
+                                            .into_iter()
+                                            .map(|spans| RichLine {
+                                                spans,
+                                                is_bullet: false,
+                                                indent: 0,
+                                            })
+                                            .collect(),
                                     }));
                                 }
                             }
@@ -430,7 +445,7 @@ fn parse_html_table(table_html: &str) -> Option<RichTable> {
     let mut in_thead = false;
     let mut in_tr = false;
     let mut tr_is_header = false;
-    let mut current_cells: Vec<Vec<RichSpan>> = Vec::new();
+    let mut current_cells: Vec<RichTableCell> = Vec::new();
     let mut tr_saw_th = false;
     let mut tr_saw_td = false;
 
@@ -470,8 +485,8 @@ fn parse_html_table(table_html: &str) -> Option<RichTable> {
                         .map(|rel| cell_start + rel)
                         .unwrap_or(table_html.len());
                     let cell_html = &table_html[cell_start..cell_end];
-                    let cell_spans = flatten_cell_html(cell_html, is_th || tr_is_header);
-                    current_cells.push(cell_spans);
+                    let cell = parse_cell_html(cell_html, is_th || tr_is_header);
+                    current_cells.push(cell);
                     i = cell_end;
                     continue;
                 }
@@ -488,11 +503,104 @@ fn parse_html_table(table_html: &str) -> Option<RichTable> {
     let max_cols = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
     for row in &mut rows {
         while row.cells.len() < max_cols {
-            row.cells.push(Vec::new());
+            row.cells.push(RichTableCell::default());
         }
     }
 
-    Some(RichTable { rows })
+    let has_header_row = rows.iter().any(|r| r.is_header);
+    let has_any_cid = rows
+        .iter()
+        .any(|r| r.cells.iter().any(|c| !c.cids.is_empty()));
+    let has_explicit_border = table_has_nonzero_border(table_html);
+    let has_image_only_col = rows.len() <= 2
+        && rows
+            .iter()
+            .any(|r| r.cells.iter().any(|c| !c.cids.is_empty() || c.lines.is_empty()));
+    let is_layout = !has_header_row && (has_any_cid || !has_explicit_border || has_image_only_col);
+
+    Some(RichTable { rows, is_layout })
+}
+
+fn table_has_nonzero_border(table_html: &str) -> bool {
+    let Some(gt) = table_html.find('>') else {
+        return false;
+    };
+    let open_tag = table_html[..gt].to_ascii_lowercase();
+    if let Some(pos) = open_tag.find("border=") {
+        let val = open_tag[pos + 7..]
+            .trim_start_matches(['"', '\'', ' '])
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>();
+        if let Ok(n) = val.parse::<u32>() {
+            return n > 0;
+        }
+    }
+    false
+}
+
+fn extract_cell_cids(cell_html: &str) -> Vec<String> {
+    let mut cids = Vec::new();
+    let bytes = cell_html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].len() >= 4 && bytes[i..i + 4].eq_ignore_ascii_case(b"src=") {
+            // Ensure word boundary before "src=" so "xsrc=" doesn't match
+            let boundary_ok = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'<'
+                );
+            if boundary_ok {
+                let mut after_eq = cell_html[i + 4..].trim_start_matches([' ', '\t', '\r', '\n']);
+                if let Some(q) = after_eq.strip_prefix('"').or_else(|| after_eq.strip_prefix('\'')) {
+                    after_eq = q.trim_start();
+                }
+                if after_eq.len() >= 4 && after_eq.as_bytes()[..4].eq_ignore_ascii_case(b"cid:") {
+                    let after_cid = &after_eq[4..];
+                    let end = after_cid
+                        .find(['"', '\'', ' ', '>', '\t', '\r', '\n', ';', ')'])
+                        .unwrap_or(after_cid.len());
+                    let cid = after_cid[..end]
+                        .trim()
+                        .trim_start_matches('<')
+                        .trim_end_matches('>')
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !cid.is_empty() && !cids.contains(&cid) {
+                        cids.push(cid);
+                    }
+                }
+                i += 4;
+                continue;
+            }
+        }
+        let ch = cell_html[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    cids
+}
+
+fn parse_cell_html(cell_html: &str, force_bold: bool) -> RichTableCell {
+    let cids = extract_cell_cids(cell_html);
+    let paras = render_html_chunk_to_paragraphs(cell_html);
+    let mut lines: Vec<Vec<RichSpan>> = Vec::new();
+    for p in paras {
+        for line in p.lines {
+            let mut spans = line.spans;
+            if force_bold {
+                for span in &mut spans {
+                    span.bold = true;
+                }
+            }
+            trim_trailing_whitespace(&mut spans);
+            let merged = merge_adjacent_spans(spans);
+            if !merged.is_empty() {
+                lines.push(merged);
+            }
+        }
+    }
+    RichTableCell { lines, cids }
 }
 
 fn find_closing_tag_ci(haystack: &str, close_tag: &str) -> Option<usize> {
@@ -506,31 +614,6 @@ fn find_closing_tag_ci(haystack: &str, close_tag: &str) -> Option<usize> {
         i += ch.len_utf8();
     }
     None
-}
-
-fn flatten_cell_html(cell_html: &str, force_bold: bool) -> Vec<RichSpan> {
-    let paras = render_html_chunk_to_paragraphs(cell_html);
-    let mut out: Vec<RichSpan> = Vec::new();
-    for p in paras {
-        for line in p.lines {
-            if !out.is_empty() {
-                out.push(RichSpan {
-                    text: " ".to_string(),
-                    bold: force_bold,
-                    italic: false,
-                    link: None,
-                });
-            }
-            for mut span in line.spans {
-                if force_bold {
-                    span.bold = true;
-                }
-                out.push(span);
-            }
-        }
-    }
-    trim_trailing_whitespace(&mut out);
-    merge_adjacent_spans(out)
 }
 
 fn normalize_html_bold_italic_tags(html: &str) -> String {

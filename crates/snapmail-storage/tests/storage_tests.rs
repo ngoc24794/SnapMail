@@ -1,7 +1,11 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use snapmail_core::{IncomingProvider, MailError, MessageFilter, ProtocolCapabilities};
+use snapmail_core::{
+    AccountSettings, IncomingProvider, MailError, MailRule, MessageFilter, OutgoingMessage,
+    ProtocolCapabilities, RuleActions, RuleConditions, RuleMatchMode, TlsMode, FOLDER_ARCHIVE,
+    FOLDER_INBOX, FOLDER_SENT, FOLDER_TRASH,
+};
 use snapmail_storage::{compute_sha256_hex, sync_account, MailStore};
 use tempfile::TempDir;
 
@@ -290,4 +294,443 @@ fn drafts_crud_and_cascade_delete() {
         .execute("DELETE FROM accounts WHERE id = ?1", [&acc.id])
         .expect("delete account");
     assert!(store.list_drafts(None).expect("cascaded").is_empty());
+}
+
+#[test]
+fn idempotent_migration_on_legacy_schema() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("legacy.db");
+    let blobs_root = dir.path().join("blobs");
+
+    // Simulate an older DB schema without MVP columns/tables
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                protocol TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                remote_uid TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                date_ts INTEGER NOT NULL,
+                snippet TEXT NOT NULL,
+                plain_body TEXT NOT NULL,
+                raw_blob_path TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(account_id, remote_uid)
+            );
+            INSERT INTO accounts (id, email, protocol, host, port)
+            VALUES ('acc1', 'legacy@example.vn', 'pop3s', 'mail.example.vn', 995);
+            INSERT INTO messages (
+                id, account_id, remote_uid, subject, sender, date_ts,
+                snippet, plain_body, raw_blob_path, is_read, has_attachments
+            ) VALUES (
+                'msg1', 'acc1', 'uid-1', 'Legacy Mail', 'boss@example.vn', 1700000000,
+                'Hello', 'Hello world', 'aa/bb.eml', 0, 0
+            );
+            ",
+        )
+        .expect("seed legacy schema");
+    }
+
+    // Open twice to verify idempotency
+    let store1 = MailStore::open(&db_path, &blobs_root).expect("first open");
+    drop(store1);
+    let store2 = MailStore::open(&db_path, &blobs_root).expect("second open");
+
+    let settings = store2
+        .get_account_settings("acc1")
+        .expect("legacy account settings");
+    assert_eq!(settings.email, "legacy@example.vn");
+    assert_eq!(settings.pop3_tls, TlsMode::ImplicitTls);
+
+    let msgs = store2
+        .list_messages(&MessageFilter::default())
+        .expect("list migrated messages");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].folder, FOLDER_INBOX);
+    assert!(!msgs[0].is_starred);
+}
+
+#[test]
+fn folders_labels_and_local_mail_actions() {
+    let (_dir, store) = open_temp_store();
+    let acc = store
+        .upsert_account("me@example.vn", "pop3s", "mail.example.vn", 995)
+        .expect("account");
+
+    let raw1 = b"From: a@example.vn\r\nSubject: First\r\n\r\nBody 1\r\n";
+    let raw2 = b"From: b@example.vn\r\nSubject: Second\r\n\r\nBody 2\r\n";
+    let m1 = store
+        .save_raw_message(&acc.id, "u1", raw1)
+        .unwrap()
+        .unwrap();
+    let m2 = store
+        .save_raw_message(&acc.id, "u2", raw2)
+        .unwrap()
+        .unwrap();
+
+    // Folders CRUD
+    let custom = store.create_folder("Projects").expect("create folder");
+    assert!(!custom.is_system);
+    store
+        .rename_folder(&custom.id, "Client Projects")
+        .expect("rename folder");
+    store
+        .move_to_folder(&m1.id, &custom.id)
+        .expect("move to custom folder");
+
+    let folders = store
+        .list_folders_with_counts(Some(&acc.id))
+        .expect("list folders");
+    let custom_info = folders.iter().find(|f| f.id == custom.id).unwrap();
+    assert_eq!(custom_info.name, "Client Projects");
+    assert_eq!(custom_info.total_count, 1);
+    assert_eq!(custom_info.unread_count, 1);
+
+    // Deleting custom folder moves messages back to inbox
+    store.delete_folder(&custom.id).expect("delete folder");
+    let m1_after = store.get_message_header(&m1.id).unwrap().unwrap();
+    assert_eq!(m1_after.folder, FOLDER_INBOX);
+
+    // Labels CRUD + hydration
+    let lbl = store.create_label("VIP", "#7C3AED").expect("create label");
+    store
+        .set_message_labels(&m1.id, &[lbl.id.clone()])
+        .expect("set labels");
+    let labeled = store
+        .list_messages(&MessageFilter {
+            label_id: Some(lbl.id.clone()),
+            ..Default::default()
+        })
+        .expect("filter by label");
+    assert_eq!(labeled.len(), 1);
+    assert_eq!(labeled[0].label_ids, vec![lbl.id.clone()]);
+
+    let labels = store
+        .list_labels_with_counts(Some(&acc.id))
+        .expect("list labels");
+    assert_eq!(labels[0].message_count, 1);
+
+    // Local actions: mark_read, set_starred, move_to_folder(trash), empty_trash
+    store.mark_read(&m1.id, true).expect("mark read");
+    store.set_starred(&m1.id, true).expect("star");
+    let starred = store
+        .list_messages(&MessageFilter {
+            starred_only: true,
+            ..Default::default()
+        })
+        .expect("starred");
+    assert_eq!(starred.len(), 1);
+    assert!(starred[0].is_read);
+
+    store
+        .move_to_folder(&m2.id, FOLDER_TRASH)
+        .expect("move to trash");
+    let non_trash = store
+        .list_messages(&MessageFilter::default())
+        .expect("exclude trash by default");
+    assert_eq!(non_trash.len(), 1);
+    assert_eq!(non_trash[0].id, m1.id);
+
+    let trashed = store
+        .list_messages(&MessageFilter {
+            folder: Some(FOLDER_TRASH.to_string()),
+            ..Default::default()
+        })
+        .expect("trash folder");
+    assert_eq!(trashed.len(), 1);
+
+    let emptied = store.empty_trash().expect("empty trash");
+    assert_eq!(emptied, 1);
+    assert!(store.get_message_header(&m2.id).unwrap().is_none());
+
+    store.delete_label(&lbl.id).expect("delete label");
+    assert!(store.list_labels_with_counts(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mail_rules_engine_matching_priority_sync_and_run_on_inbox() {
+    let (_dir, store) = open_temp_store();
+    let acc = store
+        .upsert_account("me@huongvietgroup.com", "pop3s", "mail.example.vn", 995)
+        .expect("account");
+
+    let finance_folder = store.create_folder("Finance").expect("create Finance");
+    let vip_label = store.create_label("KeToan", "#059669").expect("label");
+
+    // Rule 1 (priority 10, stop_processing = true): exact sender ketoan@huongvietgroup.com -> Finance + KeToan + star
+    store
+        .save_rule(&MailRule {
+            id: String::new(),
+            name: "Accounting exact".to_string(),
+            enabled: true,
+            priority: 10,
+            match_mode: RuleMatchMode::All,
+            conditions: RuleConditions {
+                sender_list: vec!["ketoan@huongvietgroup.com".to_string()],
+                subject_contains: Some("hóa đơn".to_string()),
+                has_attachments: Some(false),
+            },
+            actions: RuleActions {
+                move_to_folder: Some(finance_folder.id.clone()),
+                apply_label_ids: vec![vip_label.id.clone()],
+                mark_read: false,
+                star: true,
+            },
+            stop_processing: true,
+        })
+        .expect("save rule 1");
+
+    // Rule 2 (priority 20): domain @huongvietgroup.com -> Archive + mark_read
+    // Should be skipped for msg matching Rule 1 because Rule 1 has stop_processing = true!
+    store
+        .save_rule(&MailRule {
+            id: String::new(),
+            name: "Internal domain".to_string(),
+            enabled: true,
+            priority: 20,
+            match_mode: RuleMatchMode::Any,
+            conditions: RuleConditions {
+                sender_list: vec!["@huongvietgroup.com".to_string()],
+                subject_contains: None,
+                has_attachments: None,
+            },
+            actions: RuleActions {
+                move_to_folder: Some(FOLDER_ARCHIVE.to_string()),
+                apply_label_ids: vec![],
+                mark_read: true,
+                star: false,
+            },
+            stop_processing: false,
+        })
+        .expect("save rule 2");
+
+    // Seed an existing inbox message BEFORE creating a new rule for run_rules_on_folder
+    let existing_raw = b"From: Partner <sales@partner.vn>\r\nSubject: Bao gia\r\n\r\nHi\r\n";
+    let existing_msg = store
+        .save_raw_message(&acc.id, "uid-existing", existing_raw)
+        .unwrap()
+        .unwrap();
+
+    // Sync two new messages: one hits Rule 1 (stops before Rule 2), one hits Rule 2
+    let m_ketoan = b"From: Ke Toan <ketoan@huongvietgroup.com>\r\nSubject: Gui hoa don\r\n\r\nNoi dung\r\n";
+    let m_ketoan_utf8 = "From: Ke Toan <ketoan@huongvietgroup.com>\r\nSubject: Gửi hóa đơn tháng 12\r\n\r\nNội dung\r\n";
+    let _ = m_ketoan;
+    let m_staff = b"From: Dev <dev@huongvietgroup.com>\r\nSubject: Daily standup\r\n\r\nUpdate\r\n";
+
+    let mut provider = MockProvider::new(vec![
+        (1, "uid-kt".to_string(), m_ketoan_utf8.as_bytes().to_vec()),
+        (2, "uid-staff".to_string(), m_staff.to_vec()),
+    ]);
+    let synced = sync_account(&mut provider, &store, &acc.id)
+        .await
+        .expect("sync");
+    assert_eq!(synced.len(), 2);
+
+    let kt_header = synced.iter().find(|m| m.remote_uid == "uid-kt").unwrap();
+    assert_eq!(kt_header.folder, finance_folder.id);
+    assert!(kt_header.is_starred);
+    assert!(!kt_header.is_read); // Rule 2 did NOT run due to stop_processing
+    assert_eq!(kt_header.label_ids, vec![vip_label.id.clone()]);
+
+    let staff_header = synced.iter().find(|m| m.remote_uid == "uid-staff").unwrap();
+    assert_eq!(staff_header.folder, FOLDER_ARCHIVE);
+    assert!(staff_header.is_read);
+
+    // Now add a rule for @partner.vn and run_rules_on_folder("inbox")
+    store
+        .save_rule(&MailRule {
+            id: String::new(),
+            name: "Partner star".to_string(),
+            enabled: true,
+            priority: 30,
+            match_mode: RuleMatchMode::All,
+            conditions: RuleConditions {
+                sender_list: vec!["@partner.vn".to_string()],
+                subject_contains: Some("Bao gia".to_string()),
+                has_attachments: None,
+            },
+            actions: RuleActions {
+                move_to_folder: None,
+                apply_label_ids: vec![],
+                mark_read: true,
+                star: true,
+            },
+            stop_processing: false,
+        })
+        .expect("save rule 3");
+
+    let modified = store
+        .run_rules_on_folder(FOLDER_INBOX)
+        .expect("run rules on inbox");
+    assert_eq!(modified, 1);
+
+    let updated_existing = store
+        .get_message_header(&existing_msg.id)
+        .unwrap()
+        .unwrap();
+    assert!(updated_existing.is_read);
+    assert!(updated_existing.is_starred);
+}
+
+#[test]
+fn save_sent_message_and_extract_attachment() {
+    let (_dir, store) = open_temp_store();
+    let mut settings = AccountSettings {
+        id: String::new(),
+        email: "me@huongvietgroup.com".to_string(),
+        display_name: "Me".to_string(),
+        username: "me@huongvietgroup.com".to_string(),
+        pop3_host: "mail.huongvietgroup.com".to_string(),
+        pop3_port: 995,
+        pop3_tls: TlsMode::ImplicitTls,
+        smtp_host: "mail.huongvietgroup.com".to_string(),
+        smtp_port: 587,
+        smtp_tls: TlsMode::StartTls,
+        allow_insecure_tls: false,
+    };
+    settings = store.save_account_settings(&settings).expect("save settings");
+
+    let raw_sent = concat!(
+        "From: Me <me@huongvietgroup.com>\r\n",
+        "To: client@partner.vn\r\n",
+        "Subject: Re: Hop dong\r\n",
+        "Message-ID: <sent-123@huongvietgroup.com>\r\n",
+        "In-Reply-To: <orig-1@partner.vn>\r\n",
+        "References: <root@partner.vn> <orig-1@partner.vn>\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"BND\"\r\n\r\n",
+        "--BND\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Gui anh file dinh kem.\r\n",
+        "--BND\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "Content-Disposition: attachment; filename=\"=?UTF-8?B?aG9wLWRvbmctdGhpZXQtYmkucGRm?=\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\n",
+        "JVBERi0xLjQK\r\n",
+        "--BND--\r\n"
+    );
+
+    let outgoing = OutgoingMessage {
+        from: "me@huongvietgroup.com".to_string(),
+        to: vec!["client@partner.vn".to_string()],
+        cc: vec![],
+        bcc: vec![],
+        subject: "Re: Hop dong".to_string(),
+        plain_body: "Gui anh file dinh kem.".to_string(),
+        in_reply_to: Some("<orig-1@partner.vn>".to_string()),
+        references: Some("<root@partner.vn> <orig-1@partner.vn>".to_string()),
+        attachments: vec![],
+    };
+
+    let saved = store
+        .save_sent_message(
+            &settings.id,
+            raw_sent.as_bytes(),
+            &outgoing,
+            "sent-123@huongvietgroup.com",
+        )
+        .expect("save sent");
+
+    assert_eq!(saved.folder, FOLDER_SENT);
+    assert!(saved.is_read);
+    assert_eq!(saved.to_addr, "client@partner.vn");
+
+    let sent_list = store
+        .list_messages(&MessageFilter {
+            folder: Some(FOLDER_SENT.to_string()),
+            ..Default::default()
+        })
+        .expect("list sent");
+    assert_eq!(sent_list.len(), 1);
+    assert_eq!(sent_list[0].to_addr, "client@partner.vn");
+    assert_eq!(
+        saved.message_id_header.as_deref(),
+        Some("sent-123@huongvietgroup.com")
+    );
+    assert_eq!(saved.in_reply_to.as_deref(), Some("orig-1@partner.vn"));
+    assert_eq!(
+        saved.references_header.as_deref(),
+        Some("<root@partner.vn> <orig-1@partner.vn>")
+    );
+
+    let att = store
+        .extract_message_attachment(&saved.id, 0)
+        .expect("extract attachment from store");
+    assert_eq!(att.filename, "hop-dong-thiet-bi.pdf");
+    assert_eq!(att.bytes, b"%PDF-1.4\n");
+}
+
+#[test]
+fn migration_backfills_to_addr_from_eml_blob() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("backfill.db");
+    let blobs_root = dir.path().join("blobs");
+
+    let raw_eml = b"From: Me <me@example.vn>\r\nTo: backfilled@partner.vn\r\nSubject: Sent earlier\r\n\r\nBody\r\n";
+    let blob_store = snapmail_storage::BlobStore::new(&blobs_root).expect("blob store");
+    let (_sha, rel_path) = blob_store.write_raw(raw_eml).expect("write blob");
+    let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                protocol TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                remote_uid TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                date_ts INTEGER NOT NULL,
+                snippet TEXT NOT NULL,
+                plain_body TEXT NOT NULL,
+                raw_blob_path TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                folder TEXT NOT NULL DEFAULT 'sent',
+                UNIQUE(account_id, remote_uid)
+            );
+            ",
+        )
+        .expect("create legacy schema");
+        conn.execute(
+            "INSERT INTO accounts (id, email, protocol, host, port) VALUES ('acc1', 'me@example.vn', 'pop3s', 'mail.example.vn', 995)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, remote_uid, subject, sender, date_ts, snippet, plain_body, raw_blob_path, is_read, has_attachments, folder)
+             VALUES ('m1', 'acc1', 'sent-1', 'Sent earlier', 'Me <me@example.vn>', 1700000000, 'Body', 'Body', ?1, 1, 0, 'sent')",
+            rusqlite::params![rel_str],
+        )
+        .unwrap();
+    }
+
+    let store = MailStore::open(&db_path, &blobs_root).expect("open migrated store");
+    let sent = store
+        .list_messages(&MessageFilter {
+            folder: Some(FOLDER_SENT.to_string()),
+            ..Default::default()
+        })
+        .expect("list sent");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to_addr, "backfilled@partner.vn");
 }

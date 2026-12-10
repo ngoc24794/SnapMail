@@ -6,8 +6,11 @@ pub mod provider;
 pub use error::MailError;
 pub use events::{AppCommand, AppEvent};
 pub use models::{
-    new_id, Account, AttachmentMeta, Draft, MessageDetail, MessageFilter, MessageHeader,
-    OutgoingAttachment, OutgoingMessage, ProtocolCapabilities,
+    new_id, Account, AccountSettings, AttachmentMeta, ConnectionTestResult, Draft,
+    ExtractedAttachment, Folder, Label, MailRule, MessageDetail, MessageFilter, MessageHeader,
+    OutgoingAttachment, OutgoingMessage, ProtocolCapabilities, RuleActions, RuleConditions,
+    RuleMatchMode, TlsMode, FOLDER_ARCHIVE, FOLDER_DRAFTS, FOLDER_INBOX, FOLDER_SENT,
+    FOLDER_TRASH, SYSTEM_FOLDERS,
 };
 pub use provider::{IncomingProvider, OutgoingProvider};
 

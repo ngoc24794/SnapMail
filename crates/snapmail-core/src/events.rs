@@ -1,11 +1,17 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
-use crate::{Draft, MessageDetail, MessageHeader, OutgoingMessage};
+use crate::{
+    AccountSettings, ConnectionTestResult, Draft, Folder, Label, MailRule, MessageDetail,
+    MessageFilter, MessageHeader, OutgoingMessage,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppCommand {
     SyncAccount,
     LoadMessages,
+    SetFilter(MessageFilter),
     SearchMessages(String),
     SelectMessage(String),
     OpenHtmlInBrowser(String),
@@ -14,6 +20,66 @@ pub enum AppCommand {
     SendMessage {
         draft_id: Option<String>,
         message: OutgoingMessage,
+    },
+    LoadAccountSettings,
+    SaveAccountSettings {
+        settings: AccountSettings,
+        pop3_password: Option<String>,
+        smtp_password: Option<String>,
+    },
+    TestAccountConnection {
+        settings: AccountSettings,
+        pop3_password: Option<String>,
+        smtp_password: Option<String>,
+    },
+    LoadFolders,
+    CreateFolder(String),
+    RenameFolder {
+        id: String,
+        name: String,
+    },
+    DeleteFolder(String),
+    LoadLabels,
+    CreateLabel {
+        name: String,
+        color_hex: String,
+    },
+    UpdateLabel {
+        id: String,
+        name: String,
+        color_hex: String,
+    },
+    DeleteLabel(String),
+    SetRead {
+        message_id: String,
+        is_read: bool,
+    },
+    SetStarred {
+        message_id: String,
+        is_starred: bool,
+    },
+    MoveToFolder {
+        message_id: String,
+        folder: String,
+    },
+    SetMessageLabels {
+        message_id: String,
+        label_ids: Vec<String>,
+    },
+    EmptyTrash,
+    DeletePermanently(String),
+    LoadRules,
+    SaveRule(MailRule),
+    DeleteRule(String),
+    RunRulesOnFolder(String),
+    SaveAttachment {
+        message_id: String,
+        attachment_index: usize,
+        dest_path: PathBuf,
+    },
+    OpenAttachment {
+        message_id: String,
+        attachment_index: usize,
     },
 }
 
@@ -29,5 +95,25 @@ pub enum AppEvent {
     DraftDiscarded(String),
     SendStarted,
     SendFinished(String),
+    AccountSettingsLoaded(AccountSettings),
+    AccountSettingsSaved(AccountSettings),
+    ConnectionTestFinished(ConnectionTestResult),
+    FoldersLoaded(Vec<Folder>),
+    LabelsLoaded(Vec<Label>),
+    TrashEmptied(usize),
+    MessageDeleted(String),
+    RulesLoaded(Vec<MailRule>),
+    RulesRunFinished {
+        folder: String,
+        modified_count: usize,
+    },
+    AttachmentSaved {
+        filename: String,
+        path: String,
+    },
+    AttachmentOpened {
+        filename: String,
+        path: String,
+    },
     Error(String),
 }

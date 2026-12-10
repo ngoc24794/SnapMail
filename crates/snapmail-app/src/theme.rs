@@ -27,6 +27,37 @@ pub const LIST_PANE_WIDTH: f32 = 360.0;
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1440.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 900.0;
 
+pub const LABEL_VIP: Color = Color::hex(0x7C3AED);
+pub const LABEL_VIP_TINT: Color = Color::hex(0xF5F3FF);
+pub const ON_LABEL_VIP_TINT: Color = Color::hex(0x5B21B6);
+
+pub const LABEL_FINANCE: Color = Color::hex(0x059669);
+pub const LABEL_FINANCE_TINT: Color = Color::hex(0xECFDF5);
+pub const ON_LABEL_FINANCE_TINT: Color = Color::hex(0x065F46);
+
+pub const LABEL_URGENT: Color = Color::hex(0xD97706);
+pub const LABEL_URGENT_TINT: Color = Color::hex(0xFFFBEB);
+pub const ON_LABEL_URGENT_TINT: Color = Color::hex(0x92400E);
+
+pub const LABEL_PALETTE: [&str; 6] = [
+    "#7C3AED",
+    "#059669",
+    "#D97706",
+    "#4F46E5",
+    "#DC2626",
+    "#0284C7",
+];
+
+pub fn parse_hex_color(hex: &str) -> Color {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() == 6 {
+        if let Ok(rgb) = u32::from_str_radix(clean, 16) {
+            return Color::hex(rgb);
+        }
+    }
+    Color::hex(0x4F46E5)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
     pub is_dark: bool,
@@ -81,6 +112,26 @@ impl Theme {
             outline: Color::hex(0x1E293B),
             outline_strong: Color::hex(0x334155),
             error: Color::hex(0xBA1A1A),
+        }
+    }
+
+    pub fn label_tint(&self, base: Color) -> (Color, Color) {
+        if self.is_dark {
+            (
+                self.surface.mix(base, 0.22),
+                base.mix(Color::hex(0xF8FAFC), 0.45),
+            )
+        } else if base == LABEL_VIP {
+            (LABEL_VIP_TINT, ON_LABEL_VIP_TINT)
+        } else if base == LABEL_FINANCE {
+            (LABEL_FINANCE_TINT, ON_LABEL_FINANCE_TINT)
+        } else if base == LABEL_URGENT {
+            (LABEL_URGENT_TINT, ON_LABEL_URGENT_TINT)
+        } else {
+            (
+                self.surface.mix(base, 0.12),
+                base.mix(Color::hex(0x0F172A), 0.25),
+            )
         }
     }
 

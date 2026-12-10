@@ -1,7 +1,152 @@
 use serde::{Deserialize, Serialize};
 
+pub const FOLDER_INBOX: &str = "inbox";
+pub const FOLDER_SENT: &str = "sent";
+pub const FOLDER_DRAFTS: &str = "drafts";
+pub const FOLDER_ARCHIVE: &str = "archive";
+pub const FOLDER_TRASH: &str = "trash";
+pub const SYSTEM_FOLDERS: [&str; 5] = [
+    FOLDER_INBOX,
+    FOLDER_SENT,
+    FOLDER_DRAFTS,
+    FOLDER_ARCHIVE,
+    FOLDER_TRASH,
+];
+
+fn default_inbox_folder() -> String {
+    FOLDER_INBOX.to_string()
+}
+
 pub fn new_id() -> String {
     cuid2::create_id()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TlsMode {
+    #[default]
+    ImplicitTls,
+    StartTls,
+    LegacyTls,
+}
+
+impl TlsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ImplicitTls => "implicit",
+            Self::StartTls => "starttls",
+            Self::LegacyTls => "legacy",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "starttls" | "stls" => Self::StartTls,
+            "legacy" | "native" | "schannel" => Self::LegacyTls,
+            _ => Self::ImplicitTls,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountSettings {
+    pub id: String,
+    pub email: String,
+    pub display_name: String,
+    pub username: String,
+    pub pop3_host: String,
+    pub pop3_port: u16,
+    pub pop3_tls: TlsMode,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls: TlsMode,
+    pub allow_insecure_tls: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConnectionTestResult {
+    pub pop3_ok: bool,
+    pub pop3_message: String,
+    pub smtp_ok: bool,
+    pub smtp_message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub is_system: bool,
+    pub unread_count: usize,
+    pub total_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Label {
+    pub id: String,
+    pub name: String,
+    pub color_hex: String,
+    pub message_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RuleMatchMode {
+    #[default]
+    Any,
+    All,
+}
+
+impl RuleMatchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::All => "all",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" | "and" => Self::All,
+            _ => Self::Any,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleConditions {
+    pub sender_list: Vec<String>,
+    pub subject_contains: Option<String>,
+    pub has_attachments: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleActions {
+    pub move_to_folder: Option<String>,
+    pub apply_label_ids: Vec<String>,
+    pub mark_read: bool,
+    pub star: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MailRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub match_mode: RuleMatchMode,
+    pub conditions: RuleConditions,
+    pub actions: RuleActions,
+    pub stop_processing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedAttachment {
+    pub filename: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -48,6 +193,12 @@ pub struct MessageHeader {
     pub in_reply_to: Option<String>,
     #[serde(default)]
     pub references_header: Option<String>,
+    #[serde(default = "default_inbox_folder")]
+    pub folder: String,
+    #[serde(default)]
+    pub is_starred: bool,
+    #[serde(default)]
+    pub label_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,9 +211,14 @@ pub struct MessageDetail {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MessageFilter {
     pub account_id: Option<String>,
     pub query: Option<String>,
+    pub folder: Option<String>,
+    pub label_id: Option<String>,
+    pub starred_only: bool,
+    pub include_trash: bool,
     pub unread_only: bool,
     pub with_attachments_only: bool,
     pub limit: Option<usize>,

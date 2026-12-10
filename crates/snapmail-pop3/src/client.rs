@@ -117,6 +117,11 @@ impl Pop3Client {
         Ok(())
     }
 
+    pub async fn noop(&mut self) -> Result<(), MailError> {
+        self.transport_mut()?.send_command("NOOP").await?;
+        Ok(())
+    }
+
     fn transport_mut(&mut self) -> Result<&mut Pop3Transport<Box<dyn AsyncStream>>, MailError> {
         self.transport
             .as_mut()
@@ -305,4 +310,18 @@ impl IncomingProvider for Pop3Client {
         }
         Ok(())
     }
+}
+
+pub async fn test_connection(config: &Pop3Config) -> Result<String, MailError> {
+    let mut client = Pop3Client::new(config.clone());
+    client.connect().await?;
+    client.noop().await?;
+    client.disconnect().await?;
+
+    let sec_label = match (config.security, config.tls_backend) {
+        (_, Pop3TlsBackend::NativeTls) => "Legacy TLS",
+        (Pop3Security::StartTls, _) => "STLS",
+        (Pop3Security::ImplicitTls, _) => "POP3S",
+    };
+    Ok(format!("POP3 Connected ({sec_label} · {})", config.port))
 }
