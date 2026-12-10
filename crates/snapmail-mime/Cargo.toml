@@ -1,0 +1,10 @@
+[package]
+name = "snapmail-mime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ammonia.workspace = true
+html2text.workspace = true
+mail-parser.workspace = true
+snapmail-core.workspace = true

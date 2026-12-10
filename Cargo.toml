@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/snapmail-core",
+    "crates/snapmail-pop3",
+    "crates/snapmail-smtp",
+    "crates/snapmail-mime",
+    "crates/snapmail-storage",
+    "crates/snapmail-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+async-trait = "0.1"
+cuid2 = "0.1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
+native-tls = "0.2"
+tokio-native-tls = "0.3"
+rcgen = "0.13"
+mail-parser = "0.9"
+html2text = "0.12"
+ammonia = "4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+tempfile = "3"
+cpui = "0.2.0"
+keyring = "3"
+chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
+snapmail-core = { path = "crates/snapmail-core" }
+snapmail-pop3 = { path = "crates/snapmail-pop3" }
+snapmail-smtp = { path = "crates/snapmail-smtp" }
+snapmail-mime = { path = "crates/snapmail-mime" }
+snapmail-storage = { path = "crates/snapmail-storage" }

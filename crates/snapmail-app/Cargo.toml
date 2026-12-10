@@ -1,0 +1,16 @@
+[package]
+name = "snapmail-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+cpui.workspace = true
+image.workspace = true
+keyring.workspace = true
+snapmail-core.workspace = true
+snapmail-mime.workspace = true
+snapmail-pop3.workspace = true
+snapmail-smtp.workspace = true
+snapmail-storage.workspace = true
+tokio.workspace = true

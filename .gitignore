@@ -1,0 +1,7 @@
+/target
+data/
+data-*/
+*.db
+*.db-wal
+*.db-shm
+*.eml

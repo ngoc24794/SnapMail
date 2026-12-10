@@ -1,0 +1,22 @@
+[package]
+name = "snapmail-smtp"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["legacy-tls"]
+legacy-tls = ["dep:tokio-native-tls", "dep:native-tls"]
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+native-tls = { workspace = true, optional = true }
+rustls.workspace = true
+snapmail-core.workspace = true
+tokio.workspace = true
+tokio-native-tls = { workspace = true, optional = true }
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
