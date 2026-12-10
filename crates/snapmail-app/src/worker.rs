@@ -23,6 +23,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 #[derive(Debug, Clone)]
 pub struct DecodedInlineImage {
+    pub cid: String,
     pub label: String,
     pub width: u32,
     pub height: u32,
@@ -993,6 +994,7 @@ fn decode_inline_images_from_raw(raw: &[u8]) -> Vec<DecodedInlineImage> {
                 .clone()
                 .unwrap_or_else(|| img.cid.clone());
             out.push(DecodedInlineImage {
+                cid: img.cid.to_ascii_lowercase(),
                 label,
                 width,
                 height,

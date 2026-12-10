@@ -14,7 +14,9 @@ use snapmail_core::{
     MessageHeader, OutgoingAttachment, OutgoingMessage, FOLDER_ARCHIVE, FOLDER_DRAFTS,
     FOLDER_INBOX, FOLDER_SENT, FOLDER_TRASH,
 };
-use snapmail_mime::{clean_snippet_text, RichBlock, RichParagraph, RichSpan, RichTable};
+use snapmail_mime::{
+    clean_snippet_text, RichBlock, RichParagraph, RichSpan, RichTable, RichTableCell,
+};
 
 use crate::compose_modal::{
     format_attachment_size, load_outgoing_attachments, render_compose_modal,
@@ -35,11 +37,18 @@ use crate::worker::{
 
 const VIEW_CACHE_CAPACITY: usize = 64;
 
+#[derive(Clone)]
+struct CachedBitmap {
+    cid: String,
+    label: String,
+    bitmap: Bitmap,
+}
+
 struct CachedMessageView {
     detail: MessageDetail,
     primary_blocks: Vec<RichBlock>,
     quoted_blocks: Vec<RichBlock>,
-    bitmaps: Vec<(String, Bitmap)>,
+    bitmaps: Vec<CachedBitmap>,
 }
 
 struct MessageViewCache {
@@ -91,7 +100,11 @@ fn build_cached_view(payload: LoadedMessagePayload) -> Rc<CachedMessageView> {
         .into_iter()
         .filter(|img| img.width > 0 && img.height > 0)
         .filter_map(|img| {
-            Bitmap::from_rgba(img.width, img.height, img.rgba).map(|bmp| (img.label, bmp))
+            Bitmap::from_rgba(img.width, img.height, img.rgba).map(|bitmap| CachedBitmap {
+                cid: img.cid,
+                label: img.label,
+                bitmap,
+            })
         })
         .collect();
     Rc::new(CachedMessageView {
@@ -2813,10 +2826,18 @@ impl SnapMailApp {
                         ui.separator();
 
                         // Pre-computed rich blocks (zero per-frame HTML parsing or block cloning)
+                        let mut rendered_bitmap_indices: HashSet<usize> = HashSet::new();
                         ui.key(&detail.header.id, |ui| {
                             ui.container(Style::column().w(content_w).gap(10.0))
                                 .children(|ui| {
-                                    render_rich_block_list(ui, &view.primary_blocks, content_w, t);
+                                    render_rich_block_list(
+                                        ui,
+                                        &view.primary_blocks,
+                                        content_w,
+                                        t,
+                                        &view.bitmaps,
+                                        &mut rendered_bitmap_indices,
+                                    );
 
                                     if !view.quoted_blocks.is_empty() {
                                         let toggle_label = match (self.show_quoted_history, self.lang) {
@@ -2849,29 +2870,31 @@ impl SnapMailApp {
                                                 &view.quoted_blocks,
                                                 content_w,
                                                 t,
+                                                &view.bitmaps,
+                                                &mut rendered_bitmap_indices,
                                             );
                                         }
                                     }
                                 });
                         });
 
-                        // Native inline CID image preview strip
-                        if !view.bitmaps.is_empty() {
+                        // Remaining inline CID images not already placed inside layout tables
+                        let remaining_bitmaps: Vec<&CachedBitmap> = view
+                            .bitmaps
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, _)| !rendered_bitmap_indices.contains(idx))
+                            .map(|(_, b)| b)
+                            .collect();
+                        if !remaining_bitmaps.is_empty() {
                             ui.row().w_fill().gap(SM).flex_wrap().children(|ui| {
-                                for (label, bmp) in &view.bitmaps {
-                                    let (w, h) = bmp.size();
-                                    let (disp_w, disp_h) = fit_inline_image(w, h, 320.0, 96.0);
-                                    ui.container(
-                                        Style::column()
-                                            .bg(t.surface_sidebar)
-                                            .border(1.0, t.outline)
-                                            .rounded(RADIUS_DEFAULT)
-                                            .p(XS)
-                                            .gap(2.0),
-                                    )
-                                    .children(|ui| {
-                                        ui.image(bmp).size(disp_w, disp_h).alt(label);
-                                    });
+                                for bmp in remaining_bitmaps {
+                                    let (w, h) = bmp.bitmap.size();
+                                    let (disp_w, disp_h) =
+                                        fit_inline_image(w, h, content_w.min(520.0), 220.0);
+                                    ui.image(&bmp.bitmap)
+                                        .size(disp_w, disp_h)
+                                        .alt(&bmp.label);
                                 }
                             });
                         }
@@ -3635,9 +3658,125 @@ fn render_rich_spans(
     .clicked_key()
 }
 
-fn render_native_table(ui: &mut Ui<'_>, table: &RichTable, content_w: f32, t: Theme) {
+fn find_bitmap_for_cid(cid: &str, bitmaps: &[CachedBitmap]) -> Option<usize> {
+    let target = cid.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    let target_prefix = target.split('@').next().unwrap_or("");
+    bitmaps.iter().position(|bmp| {
+        if bmp.cid == target || bmp.label.eq_ignore_ascii_case(&target) {
+            return true;
+        }
+        let bmp_prefix = bmp.cid.split('@').next().unwrap_or("");
+        !target_prefix.is_empty()
+            && (bmp_prefix == target_prefix || bmp.label.eq_ignore_ascii_case(target_prefix))
+    })
+}
+
+fn render_table_cell_contents(
+    ui: &mut Ui<'_>,
+    cell: &RichTableCell,
+    cell_text_w: f32,
+    bitmaps: &[CachedBitmap],
+    rendered_bitmap_indices: &mut HashSet<usize>,
+    max_img_w: f32,
+    max_img_h: f32,
+) -> Option<String> {
+    let mut clicked_url: Option<String> = None;
+
+    for cid in &cell.cids {
+        if let Some(idx) = find_bitmap_for_cid(cid, bitmaps) {
+            rendered_bitmap_indices.insert(idx);
+            let bmp = &bitmaps[idx];
+            let (w, h) = bmp.bitmap.size();
+            let (disp_w, disp_h) = fit_inline_image(w, h, max_img_w, max_img_h);
+            ui.image(&bmp.bitmap).size(disp_w, disp_h).alt(&bmp.label);
+        }
+    }
+
+    for line in &cell.lines {
+        if let Some(url) = render_rich_spans(ui, line, false, cell_text_w, BODY_SM, 18.0) {
+            clicked_url = Some(url);
+        }
+    }
+
+    clicked_url
+}
+
+fn render_native_table(
+    ui: &mut Ui<'_>,
+    table: &RichTable,
+    content_w: f32,
+    t: Theme,
+    bitmaps: &[CachedBitmap],
+    rendered_bitmap_indices: &mut HashSet<usize>,
+) {
     let num_cols = table.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
     if num_cols == 0 {
+        return;
+    }
+
+    if table.is_layout {
+        let mut fixed_img_w: Vec<Option<f32>> = vec![None; num_cols];
+        for col_idx in 0..num_cols {
+            let mut has_text = false;
+            let mut max_w: f32 = 0.0;
+            for row in &table.rows {
+                if let Some(cell) = row.cells.get(col_idx) {
+                    if !cell.lines.is_empty() {
+                        has_text = true;
+                    }
+                    for cid in &cell.cids {
+                        if let Some(idx) = find_bitmap_for_cid(cid, bitmaps) {
+                            let (w, h) = bitmaps[idx].bitmap.size();
+                            let (disp_w, _) = fit_inline_image(w, h, 220.0, 140.0);
+                            max_w = max_w.max(disp_w);
+                        }
+                    }
+                }
+            }
+            if !has_text && max_w > 0.0 {
+                fixed_img_w[col_idx] = Some((max_w + 16.0).clamp(32.0, (content_w * 0.45).max(32.0)));
+            }
+        }
+
+        let used_fixed: f32 = fixed_img_w.iter().flatten().sum();
+        let flex_cols = fixed_img_w.iter().filter(|w| w.is_none()).count().max(1);
+        let flex_w = ((content_w - used_fixed) / flex_cols as f32).max(40.0);
+        let col_widths: Vec<f32> = fixed_img_w
+            .into_iter()
+            .map(|w| w.unwrap_or(flex_w))
+            .collect();
+
+        ui.container(Style::column().w(content_w).gap(XS))
+            .children(|ui| {
+                for row in &table.rows {
+                    ui.container(Style::row().w_fill().items_start())
+                        .children(|ui| {
+                            for (col_idx, cell) in row.cells.iter().enumerate() {
+                                let col_w = col_widths[col_idx];
+                                let cell_w = (col_w - 8.0).max(24.0);
+                                let clicked = ui
+                                    .container(Style::column().w(col_w).pr(MD).py(XS).gap(2.0))
+                                    .children(|ui| {
+                                        render_table_cell_contents(
+                                            ui,
+                                            cell,
+                                            cell_w,
+                                            bitmaps,
+                                            rendered_bitmap_indices,
+                                            220.0,
+                                            140.0,
+                                        )
+                                    });
+                                if let Some(target_url) = clicked {
+                                    open_external_url(&target_url);
+                                }
+                            }
+                        });
+                }
+            });
         return;
     }
 
@@ -3677,9 +3816,17 @@ fn render_native_table(ui: &mut Ui<'_>, table: &RichTable, content_w: f32, t: Th
                         let col_w = col_widths[col_idx];
                         let cell_text_w = (col_w - 24.0).max(24.0);
                         let clicked = ui
-                            .container(Style::column().w(col_w).px(MD).py(SM))
+                            .container(Style::column().w(col_w).px(MD).py(SM).gap(2.0))
                             .children(|ui| {
-                                render_rich_spans(ui, cell, false, cell_text_w, BODY_SM, 18.0)
+                                render_table_cell_contents(
+                                    ui,
+                                    cell,
+                                    cell_text_w,
+                                    bitmaps,
+                                    rendered_bitmap_indices,
+                                    cell_text_w,
+                                    140.0,
+                                )
                             });
                         if let Some(target_url) = clicked {
                             open_external_url(&target_url);
@@ -3865,7 +4012,14 @@ fn format_outgoing_body(
     }
 }
 
-fn render_rich_block_list(ui: &mut Ui<'_>, blocks: &[RichBlock], content_w: f32, t: Theme) {
+fn render_rich_block_list(
+    ui: &mut Ui<'_>,
+    blocks: &[RichBlock],
+    content_w: f32,
+    t: Theme,
+    bitmaps: &[CachedBitmap],
+    rendered_bitmap_indices: &mut HashSet<usize>,
+) {
     for block in blocks {
         match block {
             RichBlock::Divider => {
@@ -3881,7 +4035,7 @@ fn render_rich_block_list(ui: &mut Ui<'_>, blocks: &[RichBlock], content_w: f32,
                 render_quote_block(ui, *depth, paragraphs, content_w, t);
             }
             RichBlock::Table(table) => {
-                render_native_table(ui, table, content_w, t);
+                render_native_table(ui, table, content_w, t, bitmaps, rendered_bitmap_indices);
             }
         }
     }

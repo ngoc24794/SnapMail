@@ -1,12 +1,14 @@
 pub mod rich;
 
-use mail_parser::{Address, HeaderValue, Message, MessageParser, MimeHeaders};
+use std::collections::HashSet;
+
+use mail_parser::{Address, HeaderValue, Message, MessageParser, MessagePart, MimeHeaders};
 use snapmail_core::{new_id, AttachmentMeta, ExtractedAttachment, MailError};
 
 pub use rich::{
     render_message_to_rich_blocks, render_message_to_rich_paragraphs, split_quoted_reply_history,
-    tokenize_links, RichBlock, RichLine, RichParagraph, RichSpan, RichTable, RichTableRow,
-    SplitRichMessage,
+    tokenize_links, RichBlock, RichLine, RichParagraph, RichSpan, RichTable, RichTableCell,
+    RichTableRow, SplitRichMessage,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +77,7 @@ pub fn parse_raw_email(raw: &[u8]) -> Result<ParsedEmail, MailError> {
     let snippet = make_snippet(&plain_body, 150);
 
     let mut attachments = Vec::new();
-    for part in message.attachments() {
+    for part in collect_real_attachments(&message, html_body.as_deref()) {
         let filename = part.attachment_name().map(str::to_string);
         let content_type = part
             .content_type()
@@ -113,6 +115,63 @@ pub fn parse_raw_email(raw: &[u8]) -> Result<ParsedEmail, MailError> {
     })
 }
 
+fn normalize_cid(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn collect_html_cid_refs(html: &str) -> HashSet<String> {
+    let mut cids = HashSet::new();
+    let mut rest = html;
+    while let Some(pos) = find_ascii_ci(rest, "cid:") {
+        let after_cid = &rest[pos + 4..];
+        let end = after_cid
+            .find(['"', '\'', ' ', '>', '\t', '\r', '\n', ';', ')'])
+            .unwrap_or(after_cid.len());
+        let cid = normalize_cid(&after_cid[..end]);
+        if !cid.is_empty() {
+            cids.insert(cid);
+        }
+        rest = &after_cid[end..];
+    }
+    cids
+}
+
+fn is_referenced_inline_cid(part: &MessagePart<'_>, html_cids: &HashSet<String>) -> bool {
+    if html_cids.is_empty() {
+        return false;
+    }
+    let Some(raw_cid) = part.content_id() else {
+        return false;
+    };
+    let cid = normalize_cid(raw_cid);
+    if cid.is_empty() {
+        return false;
+    }
+    if html_cids.contains(&cid) {
+        return true;
+    }
+    let cid_prefix = cid.split('@').next().unwrap_or("");
+    !cid_prefix.is_empty()
+        && html_cids
+            .iter()
+            .any(|h| h.split('@').next().unwrap_or("") == cid_prefix)
+}
+
+fn collect_real_attachments<'a>(
+    message: &'a Message<'a>,
+    html_body: Option<&str>,
+) -> Vec<&'a MessagePart<'a>> {
+    let html_cids = html_body.map(collect_html_cid_refs).unwrap_or_default();
+    message
+        .attachments()
+        .filter(|part| !is_referenced_inline_cid(part, &html_cids))
+        .collect()
+}
+
 pub fn extract_attachment(
     raw_eml: &[u8],
     attachment_index: usize,
@@ -121,8 +180,13 @@ pub fn extract_attachment(
         .parse(raw_eml)
         .ok_or_else(|| MailError::Parse("failed to parse MIME message".into()))?;
 
-    let part = message
-        .attachments()
+    let html_body = message
+        .body_html(0)
+        .map(|s| s.into_owned())
+        .filter(|s| !s.trim().is_empty());
+
+    let part = collect_real_attachments(&message, html_body.as_deref())
+        .into_iter()
         .nth(attachment_index)
         .ok_or_else(|| {
             MailError::Parse(format!("attachment index {attachment_index} not found"))
@@ -672,7 +736,9 @@ mod tests {
 
                 let cell_text = |row: usize, col: usize| -> String {
                     table.rows[row].cells[col]
+                        .lines
                         .iter()
+                        .flat_map(|l| l.iter())
                         .map(|s| s.text.as_str())
                         .collect()
                 };
@@ -683,7 +749,11 @@ mod tests {
                 assert_eq!(cell_text(1, 1), "-");
                 assert_eq!(cell_text(2, 0), "Ngày công chính thức");
                 assert_eq!(cell_text(2, 1), "23");
-                assert!(table.rows[2].cells[1].iter().all(|s| s.bold));
+                assert!(table.rows[2].cells[1]
+                    .lines
+                    .iter()
+                    .flat_map(|l| l.iter())
+                    .all(|s| s.bold));
                 assert_eq!(cell_text(3, 0), "Ngày nghỉ phép năm");
                 assert_eq!(cell_text(3, 1), "0");
                 assert_eq!(cell_text(4, 0), "Ngày nghỉ lễ");
@@ -691,10 +761,12 @@ mod tests {
 
                 for row in &table.rows {
                     for cell in &row.cells {
-                        for span in cell {
-                            assert!(!span.text.contains('│'));
-                            assert!(!span.text.contains('┼'));
-                            assert!(!span.text.contains('─'));
+                        for line in &cell.lines {
+                            for span in line {
+                                assert!(!span.text.contains('│'));
+                                assert!(!span.text.contains('┼'));
+                                assert!(!span.text.contains('─'));
+                            }
                         }
                     }
                 }
@@ -883,10 +955,24 @@ mod tests {
             "</tr></table></body></html>"
         );
         let blocks = render_message_to_rich_blocks("", Some(html));
-        let rendered = format!("{blocks:?}");
-        assert!(!rendered.contains("Description: cid:"));
-        assert!(!rendered.contains("image001.png"));
-        assert!(rendered.contains("Phòng Nhân Sự"));
+        let table = blocks
+            .iter()
+            .find_map(|b| match b {
+                RichBlock::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("expected table");
+        assert_eq!(table.rows[0].cells[0].cids, vec!["image001.png@01d43002"]);
+        let text_rendered: String = table.rows[0]
+            .cells
+            .iter()
+            .flat_map(|c| c.lines.iter())
+            .flat_map(|l| l.iter())
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(!text_rendered.contains("Description: cid:"));
+        assert!(!text_rendered.contains("image001.png"));
+        assert!(text_rendered.contains("Phòng Nhân Sự"));
     }
 
     #[test]
@@ -922,6 +1008,71 @@ mod tests {
         assert_eq!(extracted.filename, "báo-cao-ngày.txt");
         assert_eq!(extracted.content_type, "text/plain");
         assert_eq!(extracted.bytes, b"SnapMail UTF-8: \xC4\x90\xC3\xA0 N\xE1\xBA\xB5ng\n");
+        assert!(extract_attachment(raw.as_bytes(), 1).is_err());
+    }
+
+    #[test]
+    fn signature_table_preserves_cid_in_cell_and_br_lines() {
+        let html = concat!(
+            "<html><body><table><tr>",
+            "<td><img src=\"cid:image001.png\"></td>",
+            "<td><b>NHÂN SỰ TẬP ĐOÀN</b><br>Địa chỉ: Hà Nội<br>SĐT: 024-123456<br>Email: hr@huongvietgroup.com<br>Website: https://huongvietgroup.com</td>",
+            "</tr></table></body></html>"
+        );
+        let blocks = render_message_to_rich_blocks("", Some(html));
+        let table = blocks
+            .iter()
+            .find_map(|b| match b {
+                RichBlock::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("expected RichBlock::Table");
+        assert!(table.is_layout);
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0].cells.len(), 2);
+        assert_eq!(table.rows[0].cells[0].cids, vec!["image001.png"]);
+        assert!(table.rows[0].cells[1].lines.len() >= 5);
+    }
+
+    #[test]
+    fn inline_cid_excluded_from_attachments_and_extract_index_matches() {
+        let raw = concat!(
+            "From: hr@huongvietgroup.com\r\n",
+            "To: user@huongvietgroup.com\r\n",
+            "Subject: Signature + PDF\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"MIXBND\"\r\n\r\n",
+            "--MIXBND\r\n",
+            "Content-Type: multipart/related; boundary=\"RELBND\"\r\n\r\n",
+            "--RELBND\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<html><body><p>Hello</p><img src=\"cid:image001.png\"></body></html>\r\n",
+            "--RELBND\r\n",
+            "Content-Type: image/png; name=\"logo.png\"\r\n",
+            "Content-ID: <image001.png>\r\n",
+            "Content-Disposition: inline; filename=\"logo.png\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgo=\r\n",
+            "--RELBND--\r\n",
+            "--MIXBND\r\n",
+            "Content-Type: application/pdf; name=\"report.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"report.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "JVBERi0xLjQK\r\n",
+            "--MIXBND--\r\n"
+        );
+
+        let parsed = parse_raw_email(raw.as_bytes()).expect("parse");
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename.as_deref(), Some("report.pdf"));
+
+        let inline_images = extract_inline_images(raw.as_bytes());
+        assert_eq!(inline_images.len(), 1);
+        assert_eq!(inline_images[0].cid, "image001.png");
+
+        let extracted = extract_attachment(raw.as_bytes(), 0).expect("extract real attachment");
+        assert_eq!(extracted.filename, "report.pdf");
+        assert_eq!(extracted.bytes, b"%PDF-1.4\n");
         assert!(extract_attachment(raw.as_bytes(), 1).is_err());
     }
 }
