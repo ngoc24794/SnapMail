@@ -13,7 +13,7 @@ use snapmail_core::{MailError, OutgoingMessage, OutgoingProvider};
 
 use crate::config::{default_tls_config, SmtpConfig, SmtpSecurity, SmtpTlsBackend};
 use crate::mime_builder::{
-    build_rfc5322_message, dot_stuff_for_smtp, encode_base64, extract_bare_email,
+    build_rfc5322_message_with_id, dot_stuff_for_smtp, encode_base64, extract_bare_email,
 };
 
 enum SmtpStream {
@@ -224,26 +224,8 @@ impl SmtpClient {
             }
         }
     }
-}
 
-#[async_trait]
-impl OutgoingProvider for SmtpClient {
-    async fn send_message(&mut self, msg: &OutgoingMessage) -> Result<(), MailError> {
-        let recipients: Vec<String> = msg
-            .to
-            .iter()
-            .chain(msg.cc.iter())
-            .chain(msg.bcc.iter())
-            .map(|r| extract_bare_email(r))
-            .filter(|r| !r.is_empty())
-            .collect();
-
-        if recipients.is_empty() {
-            return Err(MailError::Protocol(
-                "cannot send message with no recipients".into(),
-            ));
-        }
-
+    async fn connect_and_auth(&self) -> Result<BufReader<SmtpStream>, MailError> {
         let stream = self.connect_tls().await?;
         let mut reader = BufReader::new(stream);
 
@@ -266,6 +248,29 @@ impl OutgoingProvider for SmtpClient {
         }
 
         authenticate(&mut reader, &self.config, &ehlo_lines).await?;
+        Ok(reader)
+    }
+
+    pub async fn send_message_returning_raw(
+        &mut self,
+        msg: &OutgoingMessage,
+    ) -> Result<(String, Vec<u8>), MailError> {
+        let recipients: Vec<String> = msg
+            .to
+            .iter()
+            .chain(msg.cc.iter())
+            .chain(msg.bcc.iter())
+            .map(|r| extract_bare_email(r))
+            .filter(|r| !r.is_empty())
+            .collect();
+
+        if recipients.is_empty() {
+            return Err(MailError::Protocol(
+                "cannot send message with no recipients".into(),
+            ));
+        }
+
+        let mut reader = self.connect_and_auth().await?;
 
         let from_bare = extract_bare_email(&msg.from);
         let (mail_code, mail_lines) =
@@ -296,7 +301,7 @@ impl OutgoingProvider for SmtpClient {
             )));
         }
 
-        let raw_mime = build_rfc5322_message(msg);
+        let (message_id_header, raw_mime) = build_rfc5322_message_with_id(msg);
         let stuffed = dot_stuff_for_smtp(&raw_mime);
         let inner = reader.get_mut();
         inner.write_all(&stuffed).await?;
@@ -311,8 +316,28 @@ impl OutgoingProvider for SmtpClient {
         }
 
         let _ = send_smtp_cmd(&mut reader, "QUIT").await;
-        Ok(())
+        Ok((message_id_header, raw_mime))
     }
+}
+
+#[async_trait]
+impl OutgoingProvider for SmtpClient {
+    async fn send_message(&mut self, msg: &OutgoingMessage) -> Result<(), MailError> {
+        self.send_message_returning_raw(msg).await.map(|_| ())
+    }
+}
+
+pub async fn test_connection(config: &SmtpConfig) -> Result<String, MailError> {
+    let client = SmtpClient::new(config.clone());
+    let mut reader = client.connect_and_auth().await?;
+    let _ = send_smtp_cmd(&mut reader, "QUIT").await;
+
+    let sec_label = match (config.security, config.tls_backend) {
+        (_, SmtpTlsBackend::NativeTls) => "Legacy TLS",
+        (SmtpSecurity::StartTls, _) => "STARTTLS",
+        (SmtpSecurity::ImplicitTls, _) => "SMTPS",
+    };
+    Ok(format!("SMTP Connected ({sec_label} · {})", config.port))
 }
 
 async fn authenticate(

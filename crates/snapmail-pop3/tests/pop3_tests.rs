@@ -463,3 +463,102 @@ fn tls_backend_from_env_str_and_config_builders() {
     assert_eq!(custom_cfg.tls_backend, Pop3TlsBackend::NativeTls);
     assert!(custom_cfg.accept_invalid_certs);
 }
+
+#[tokio::test]
+async fn pop3_noop_and_quit_never_sends_dele() {
+    let (server_config, client_config) = build_ephemeral_tls_configs();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("local addr").port();
+    let acceptor = TlsAcceptor::from(server_config);
+    let seen_commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_commands);
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let tls = acceptor.accept(tcp).await.expect("tls accept");
+        let (reader, mut writer) = tokio::io::split(tls);
+        let mut lines = BufReader::new(reader);
+
+        writer.write_all(b"+OK mock POP3S\r\n").await.unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = lines.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            let cmd = line.trim_end_matches(['\r', '\n']).to_string();
+            seen_clone.lock().unwrap().push(cmd.clone());
+            if cmd == "USER alice" || cmd == "PASS secret" || cmd == "NOOP" {
+                writer.write_all(b"+OK\r\n").await.unwrap();
+            } else if cmd == "QUIT" {
+                writer.write_all(b"+OK bye\r\n").await.unwrap();
+                break;
+            } else {
+                writer.write_all(b"-ERR unknown\r\n").await.unwrap();
+            }
+        }
+    });
+
+    let cfg = Pop3Config::new("localhost", "alice", "secret").with_port(port);
+    let mut client = Pop3Client::with_tls_config(cfg, client_config);
+    client.connect().await.expect("connect");
+    client.noop().await.expect("noop");
+    client.disconnect().await.expect("quit");
+    server_task.await.expect("server task");
+
+    let cmds = seen_commands.lock().unwrap();
+    assert!(!cmds.iter().any(|c| c.to_ascii_uppercase().starts_with("DELE")));
+    assert_eq!(*cmds, vec!["USER alice", "PASS secret", "NOOP", "QUIT"]);
+}
+
+#[cfg(feature = "legacy-tls")]
+#[tokio::test]
+async fn pop3_test_connection_runs_noop_and_quit() {
+    let (server_config, _) = build_ephemeral_tls_configs();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("local addr").port();
+    let acceptor = TlsAcceptor::from(server_config);
+    let seen_commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_commands);
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let tls = acceptor.accept(tcp).await.expect("tls accept");
+        let (reader, mut writer) = tokio::io::split(tls);
+        let mut lines = BufReader::new(reader);
+
+        writer.write_all(b"+OK mock POP3S\r\n").await.unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = lines.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            let cmd = line.trim_end_matches(['\r', '\n']).to_string();
+            seen_clone.lock().unwrap().push(cmd.clone());
+            if cmd == "USER alice" || cmd == "PASS secret" || cmd == "NOOP" {
+                writer.write_all(b"+OK\r\n").await.unwrap();
+            } else if cmd == "QUIT" {
+                writer.write_all(b"+OK bye\r\n").await.unwrap();
+                break;
+            } else {
+                writer.write_all(b"-ERR unknown\r\n").await.unwrap();
+            }
+        }
+    });
+
+    let cfg = Pop3Config::new("localhost", "alice", "secret")
+        .with_port(port)
+        .with_accept_invalid_certs(true);
+    let status = snapmail_pop3::test_connection(&cfg)
+        .await
+        .expect("test_connection");
+    server_task.await.expect("server task");
+
+    assert!(status.contains("POP3 Connected"));
+    let cmds = seen_commands.lock().unwrap();
+    assert!(!cmds.iter().any(|c| c.to_ascii_uppercase().starts_with("DELE")));
+    assert_eq!(*cmds, vec!["USER alice", "PASS secret", "NOOP", "QUIT"]);
+}

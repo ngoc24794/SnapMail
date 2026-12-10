@@ -509,6 +509,7 @@ impl SnapMailApp {
                         self.status_error = Some(msg.clone());
                         self.composer_status = Some((true, msg));
                     }
+                    _ => {}
                 },
                 WorkerEvent::MessageLoaded(payload) => {
                     let msg_id = payload.detail.header.id.clone();
@@ -2303,6 +2304,9 @@ mod tests {
                     message_id_header: None,
                     in_reply_to: None,
                     references_header: None,
+                    folder: snapmail_core::FOLDER_INBOX.to_string(),
+                    is_starred: false,
+                    label_ids: Vec::new(),
                 },
                 text_body: String::new(),
                 html_body: None,

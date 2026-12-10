@@ -374,3 +374,74 @@ async fn starttls_refuses_when_server_rejects_and_never_sends_auth_in_plaintext(
     assert!(!joined.contains("AUTH"));
     assert!(!joined.contains("secret"));
 }
+
+#[tokio::test]
+async fn smtp_send_message_returning_raw_returns_msg_id_and_eml() {
+    let (server_cfg, client_cfg) = build_test_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let acceptor = TlsAcceptor::from(server_cfg);
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        run_mock_smtp_session(tls, true, true).await
+    });
+
+    let cfg = SmtpConfig::new("localhost", "sender@example.com", "secret")
+        .with_port(port)
+        .with_security(SmtpSecurity::ImplicitTls);
+    let mut client = SmtpClient::with_tls_config(cfg, client_cfg);
+
+    let msg = OutgoingMessage {
+        from: "sender@example.com".to_string(),
+        to: vec!["dest@example.com".to_string()],
+        cc: vec![],
+        bcc: vec![],
+        subject: "Sent persistence test".to_string(),
+        plain_body: "Hello sent folder".to_string(),
+        in_reply_to: Some("<parent@example.com>".to_string()),
+        references: Some("<root@example.com> <parent@example.com>".to_string()),
+        attachments: vec![],
+    };
+
+    let (msg_id, raw_eml) = client
+        .send_message_returning_raw(&msg)
+        .await
+        .expect("send_message_returning_raw");
+    let (cmds, _) = server_task.await.unwrap();
+
+    assert!(!msg_id.is_empty());
+    let raw_str = String::from_utf8_lossy(&raw_eml);
+    assert!(raw_str.contains(&format!("Message-ID: <{msg_id}>")));
+    assert!(raw_str.contains("In-Reply-To: <parent@example.com>"));
+    assert!(cmds.iter().any(|c| c == "QUIT"));
+}
+
+#[cfg(feature = "legacy-tls")]
+#[tokio::test]
+async fn smtp_test_connection_accepts_invalid_certs() {
+    let (server_cfg, _) = build_test_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let acceptor = TlsAcceptor::from(server_cfg);
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        run_mock_smtp_session(tls, true, true).await
+    });
+
+    let cfg = SmtpConfig::new("localhost", "sender@example.com", "secret")
+        .with_port(port)
+        .with_security(SmtpSecurity::ImplicitTls)
+        .with_accept_invalid_certs(true);
+    let status = snapmail_smtp::test_connection(&cfg)
+        .await
+        .expect("smtp test_connection");
+    let (cmds, _) = server_task.await.unwrap();
+
+    assert!(status.contains("SMTP Connected"));
+    assert!(cmds.iter().any(|c| c.starts_with("EHLO ")));
+    assert!(cmds.iter().any(|c| c == "QUIT"));
+}

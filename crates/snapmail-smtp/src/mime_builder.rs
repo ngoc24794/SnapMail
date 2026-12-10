@@ -56,9 +56,14 @@ pub fn encode_rfc2047_utf8(text: &str) -> String {
 }
 
 pub fn build_rfc5322_message(msg: &OutgoingMessage) -> Vec<u8> {
+    build_rfc5322_message_with_id(msg).1
+}
+
+pub fn build_rfc5322_message_with_id(msg: &OutgoingMessage) -> (String, Vec<u8>) {
     let from_bare = extract_bare_email(&msg.from);
     let domain = from_bare.split('@').nth(1).unwrap_or("snapmail.local");
-    let msg_id = format!("<{}@{}>", new_id(), domain);
+    let bare_msg_id = format!("{}@{}", new_id(), domain);
+    let msg_id = format!("<{bare_msg_id}>");
     let date_hdr = Local::now().to_rfc2822();
 
     let mut out = String::with_capacity(512 + msg.plain_body.len());
@@ -126,7 +131,7 @@ pub fn build_rfc5322_message(msg: &OutgoingMessage) -> Vec<u8> {
         out.push_str(&format!("--{boundary}--\r\n"));
     }
 
-    out.into_bytes()
+    (bare_msg_id, out.into_bytes())
 }
 
 pub fn dot_stuff_for_smtp(raw: &[u8]) -> Vec<u8> {

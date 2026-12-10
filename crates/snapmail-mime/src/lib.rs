@@ -1,7 +1,7 @@
 pub mod rich;
 
 use mail_parser::{Address, HeaderValue, Message, MessageParser, MimeHeaders};
-use snapmail_core::{new_id, AttachmentMeta, MailError};
+use snapmail_core::{new_id, AttachmentMeta, ExtractedAttachment, MailError};
 
 pub use rich::{
     render_message_to_rich_blocks, render_message_to_rich_paragraphs, split_quoted_reply_history,
@@ -110,6 +110,43 @@ pub fn parse_raw_email(raw: &[u8]) -> Result<ParsedEmail, MailError> {
         message_id_header,
         in_reply_to,
         references_header,
+    })
+}
+
+pub fn extract_attachment(
+    raw_eml: &[u8],
+    attachment_index: usize,
+) -> Result<ExtractedAttachment, MailError> {
+    let message = MessageParser::default()
+        .parse(raw_eml)
+        .ok_or_else(|| MailError::Parse("failed to parse MIME message".into()))?;
+
+    let part = message
+        .attachments()
+        .nth(attachment_index)
+        .ok_or_else(|| {
+            MailError::Parse(format!("attachment index {attachment_index} not found"))
+        })?;
+
+    let filename = part
+        .attachment_name()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("attachment-{}.bin", attachment_index + 1));
+
+    let content_type = part
+        .content_type()
+        .map(|ct| match &ct.c_subtype {
+            Some(sub) => format!("{}/{}", ct.c_type, sub),
+            None => ct.c_type.to_string(),
+        })
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+
+    Ok(ExtractedAttachment {
+        filename,
+        content_type,
+        bytes: part.contents().to_vec(),
     })
 }
 
@@ -858,5 +895,33 @@ mod tests {
             clean_snippet_text("*Kính gửi Phòng DVKH, Phòng DEV, **Phòng Kỹ thuật -*"),
             "Kính gửi Phòng DVKH, Phòng DEV, Phòng Kỹ thuật -"
         );
+    }
+
+    #[test]
+    fn extract_attachment_reads_exact_bytes_and_utf8_filename() {
+        let raw = concat!(
+            "From: sender@example.com\r\n",
+            "To: receiver@example.com\r\n",
+            "Subject: Attachment test\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"BOUND123\"\r\n\r\n",
+            "--BOUND123\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "See attached.\r\n",
+            "--BOUND123\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Disposition: attachment; filename=\"=?UTF-8?B?YsOhby1jYW8tbmfDoHkudHh0?=\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "U25hcE1haWwgVVRGLTg6IMSQw6AgTuG6tW5nCg==\r\n",
+            "--BOUND123--\r\n"
+        );
+
+        let parsed = parse_raw_email(raw.as_bytes()).expect("parse email");
+        assert_eq!(parsed.attachments.len(), 1);
+        let extracted = extract_attachment(raw.as_bytes(), 0).expect("extract attachment");
+        assert_eq!(extracted.filename, "báo-cao-ngày.txt");
+        assert_eq!(extracted.content_type, "text/plain");
+        assert_eq!(extracted.bytes, b"SnapMail UTF-8: \xC4\x90\xC3\xA0 N\xE1\xBA\xB5ng\n");
+        assert!(extract_attachment(raw.as_bytes(), 1).is_err());
     }
 }

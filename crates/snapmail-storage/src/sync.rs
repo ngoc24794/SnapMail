@@ -17,7 +17,16 @@ pub async fn sync_account(
         }
         let raw = provider.fetch_raw_message(msg_num).await?;
         if let Some(header) = store.save_raw_message(account_id, &uid, &raw)? {
-            newly_saved.push(header);
+            let modified = store.apply_rules_to_message(&header.id)?;
+            if modified {
+                if let Some(updated) = store.get_message_header(&header.id)? {
+                    newly_saved.push(updated);
+                } else {
+                    newly_saved.push(header);
+                }
+            } else {
+                newly_saved.push(header);
+            }
         }
     }
 

@@ -355,6 +355,9 @@ mod tests {
             message_id_header: msg_id.map(ToString::to_string),
             in_reply_to: in_reply_to.map(ToString::to_string),
             references_header: refs.map(ToString::to_string),
+            folder: snapmail_core::FOLDER_INBOX.to_string(),
+            is_starred: false,
+            label_ids: Vec::new(),
         }
     }
 
