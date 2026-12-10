@@ -22,13 +22,14 @@ use crate::compose_modal::{
     format_attachment_size, load_outgoing_attachments, render_compose_modal,
     spawn_pick_files_dialog, spawn_save_file_dialog, ComposeModalAction, ComposeModalState,
 };
+use crate::icons::SoftIcons;
 use crate::settings_modal::{
     render_settings_modal, SettingsModalState, SettingsRenderCtx, SettingsTab,
 };
 use crate::theme::{
-    parse_hex_color, Theme, BODY_MD, BODY_SM, HEADLINE_LG, LABEL_MD, LABEL_PALETTE, LABEL_SM, LG,
-    LIST_PANE_WIDTH, MD, MONO_SM, RADIUS_DEFAULT, RADIUS_FULL, RADIUS_SM, SIDEBAR_WIDTH, SM,
-    TITLE_MD, TITLE_SM, XL, XS,
+    parse_hex_color, Theme, BODY_MD, BODY_SM, HEADLINE_LG, LABEL_PALETTE, LABEL_SM, LG,
+    LIST_PANE_WIDTH, MD, RADIUS_DEFAULT, RADIUS_FULL, RADIUS_LG, RADIUS_SM, RADIUS_XL,
+    SIDEBAR_WIDTH, SM, TITLEBAR_HEIGHT, WORKSPACE_GAP, XL, XS,
 };
 use crate::threading::build_threaded_rows;
 use crate::worker::{
@@ -224,6 +225,7 @@ pub struct SnapMailApp {
     worker: Option<WorkerHandle>,
     account_id: String,
     account_email: String,
+    account_display_name: Option<String>,
     folders: Vec<Folder>,
     labels: Vec<Label>,
     active_nav: NavTarget,
@@ -234,6 +236,7 @@ pub struct SnapMailApp {
     view_cache: MessageViewCache,
     search_query: String,
     last_sent_query: String,
+    search_focused: bool,
     is_syncing: bool,
     status_error: Option<String>,
     last_synced_count: Option<usize>,
@@ -262,6 +265,7 @@ pub struct SnapMailApp {
     rules: Vec<MailRule>,
     settings_modal: SettingsModalState,
     brand_logo: Option<Bitmap>,
+    icons: SoftIcons,
 }
 
 impl SnapMailApp {
@@ -271,16 +275,47 @@ impl SnapMailApp {
             .as_ref()
             .map(|a| a.id.clone())
             .unwrap_or_default();
+        let account_display_name = startup_acc.as_ref().and_then(|a| a.display_name.clone());
         let account_email = startup_acc
             .map(|a| a.email)
             .unwrap_or_else(|| "demo@snapmail.local".to_string());
 
+        let theme = match std::env::var("SNAPMAIL_DEMO_THEME").ok().as_deref() {
+            Some("dark") => Theme::dark(),
+            Some("light") => Theme::light(),
+            _ => Theme::light(),
+        };
+
+        let mut compose_modal = None;
+        let mut pending_open_settings = None;
+        match std::env::var("SNAPMAIL_OPEN_MODAL").ok().as_deref() {
+            Some("compose") => {
+                let mut modal = ComposeModalState::new(account_id.clone());
+                if modal.to_addrs.is_empty() {
+                    modal.to_addrs = "quan.tran@partner.vn".to_string();
+                }
+                if modal.subject.is_empty() {
+                    modal.subject = "Re: Báo cáo tiến độ PoC tuần 2".to_string();
+                }
+                if modal.body.is_empty() {
+                    modal.body = "Chào anh Quân,\n\nBên mình đã nhận được tài liệu nghiệm thu và đang tiến hành kiểm tra.".to_string();
+                }
+                compose_modal = Some(modal);
+            }
+            Some("settings-accounts") => pending_open_settings = Some(0),
+            Some("settings-rules") => pending_open_settings = Some(1),
+            Some("settings-folders") => pending_open_settings = Some(2),
+            Some("settings-general") => pending_open_settings = Some(3),
+            _ => {}
+        }
+
         Self {
-            theme: Theme::light(),
+            theme,
             lang: Lang::En,
             worker: None,
             account_id,
             account_email,
+            account_display_name,
             folders: Vec::new(),
             labels: Vec::new(),
             active_nav: NavTarget::Folder(FOLDER_INBOX.to_string()),
@@ -291,12 +326,13 @@ impl SnapMailApp {
             view_cache: MessageViewCache::new(VIEW_CACHE_CAPACITY),
             search_query: String::new(),
             last_sent_query: String::new(),
+            search_focused: false,
             is_syncing: false,
             status_error: None,
             last_synced_count: None,
             drafts: HashMap::new(),
             composer: None,
-            compose_modal: None,
+            compose_modal,
             is_sending: false,
             composer_status: None,
             demo_reply_seeded: false,
@@ -314,11 +350,12 @@ impl SnapMailApp {
             pending_save_target: None,
             save_file_rx: None,
             pending_toasts: Vec::new(),
-            pending_open_settings: None,
+            pending_open_settings,
             pending_rule_for_sender: None,
             rules: Vec::new(),
             settings_modal: SettingsModalState::new(),
             brand_logo: load_brand_logo(),
+            icons: SoftIcons::load(),
         }
     }
 
@@ -738,6 +775,9 @@ impl SnapMailApp {
                         if !settings.email.is_empty() {
                             self.account_email = settings.email.clone();
                         }
+                        if !settings.display_name.trim().is_empty() {
+                            self.account_display_name = Some(settings.display_name.clone());
+                        }
                         self.settings_modal.on_account_settings_loaded(settings);
                     }
                     AppEvent::AccountSettingsSaved(settings) => {
@@ -746,6 +786,9 @@ impl SnapMailApp {
                         }
                         if !settings.email.is_empty() {
                             self.account_email = settings.email.clone();
+                        }
+                        if !settings.display_name.trim().is_empty() {
+                            self.account_display_name = Some(settings.display_name.clone());
                         }
                         self.settings_modal.on_account_settings_saved(settings);
                     }
@@ -940,6 +983,7 @@ impl SnapMailApp {
         }
     }
 
+    #[allow(dead_code)]
     fn folder_display_name(&self, folder_key: &str) -> String {
         match folder_key {
             FOLDER_INBOX | FOLDER_SENT | FOLDER_DRAFTS | FOLDER_ARCHIVE | FOLDER_TRASH => {
@@ -984,6 +1028,7 @@ impl SnapMailApp {
         }
     }
 
+    #[allow(dead_code)]
     fn sync_status_label(&self) -> String {
         if self.is_syncing {
             return match self.lang {
@@ -1003,70 +1048,246 @@ impl SnapMailApp {
 
     fn render_top_bar(&mut self, ui: &mut Ui<'_>) {
         let t = self.theme;
-        let center_title = format!("SnapMail — {}", self.active_nav_title());
+        let (win_w, _) = ui.window_size();
+        let search_w = (win_w - 640.0).clamp(220.0, 440.0);
 
         ui.container(
             Style::row()
                 .w_fill()
-                .h(40.0)
-                .bg(t.surface_sidebar)
-                .px(MD)
+                .h(TITLEBAR_HEIGHT)
+                .bg(t.glass_titlebar)
+                .px(LG)
                 .items_center()
                 .justify_between()
                 .gap(MD),
         )
         .children(|ui| {
-            // Draggable left + center title region
-            let ((), drag_resp) = ui
-                .container(
-                    Style::row()
-                        .w_fill()
-                        .h_fill()
-                        .items_center()
-                        .justify_between()
-                        .pr(MD),
-                )
-                .drag_window()
-                .children_with_response(|ui| {
-                    ui.row().items_center().gap(SM).children(|ui| {
-                        if let Some(ref logo) = self.brand_logo {
-                            ui.image(logo).size(22.0, 22.0).alt("SnapMail");
-                        } else {
-                            ui.icon(IconName::Mail).size(16).text_color(t.primary);
-                        }
-                        ui.text("SnapMail").text_size(14.0).font_semibold();
-                        ui.container(
+            // Left cluster: macOS traffic lights (interactive, outside drag_window) + Brand
+            ui.row().items_center().gap(MD).children(|ui| {
+                ui.row().items_center().gap(SM).children(|ui| {
+                    let ((), red_resp) = ui
+                        .container(Style::row().size(12.0, 12.0).rounded(RADIUS_FULL).bg(t.traffic_red))
+                        .hover(|s| s.bg(t.traffic_red.alpha(0.82)))
+                        .children_with_response(|_| {});
+                    if red_resp.clicked() {
+                        ui.request_close();
+                    }
+
+                    let ((), yellow_resp) = ui
+                        .container(
                             Style::row()
-                                .bg(t.surface)
-                                .border(1.0, t.outline)
-                                .rounded(RADIUS_SM)
-                                .px(6.0)
-                                .py(2.0),
+                                .size(12.0, 12.0)
+                                .rounded(RADIUS_FULL)
+                                .bg(t.traffic_yellow),
                         )
-                        .children(|ui| {
-                            ui.text("v0.9").text_size(11.0).mono().muted();
-                        });
-                    });
+                        .hover(|s| s.bg(t.traffic_yellow.alpha(0.82)))
+                        .children_with_response(|_| {});
+                    if yellow_resp.clicked() {
+                        ui.minimize_window();
+                    }
 
-                    ui.text(center_title).text_size(LABEL_SM).muted();
-
-                    // Spacer so center title stays centered relative to the window
-                    ui.container(Style::row().w(60.0));
+                    let ((), green_resp) = ui
+                        .container(
+                            Style::row()
+                                .size(12.0, 12.0)
+                                .rounded(RADIUS_FULL)
+                                .bg(t.traffic_green),
+                        )
+                        .hover(|s| s.bg(t.traffic_green.alpha(0.82)))
+                        .children_with_response(|_| {});
+                    if green_resp.clicked() {
+                        ui.set_window_maximized(!ui.window_maximized());
+                    }
                 });
 
-            if drag_resp.double_clicked() {
+                let ((), brand_drag) = ui
+                    .container(Style::row().h(TITLEBAR_HEIGHT).items_center().gap(SM))
+                    .drag_window()
+                    .children_with_response(|ui| {
+                        if let Some(ref logo) = self.brand_logo {
+                            ui.image(logo).size(24.0, 24.0).alt("SnapMail");
+                        } else {
+                            ui.icon(IconName::Mail).size(18).text_color(t.primary);
+                        }
+                        ui.text("SnapMail")
+                            .text_size(14.0)
+                            .font_semibold()
+                            .text_color(t.on_surface);
+                        ui.container(
+                            Style::row()
+                                .bg(t.glass_pill)
+                                .border(1.0, t.glass_border_subtle)
+                                .rounded(RADIUS_FULL)
+                                .px(8.0)
+                                .py(2.0)
+                                .items_center(),
+                        )
+                        .children(|ui| {
+                            ui.text("v0.1.0")
+                                .text_size(10.5)
+                                .mono()
+                                .text_color(t.on_surface_muted);
+                        });
+                    });
+                if brand_drag.double_clicked() {
+                    ui.set_window_maximized(!ui.window_maximized());
+                }
+            });
+
+            // Draggable spacer (left of search)
+            let ((), drag_left) = ui
+                .container(Style::row().w_fill().h_fill())
+                .drag_window()
+                .children_with_response(|_| {});
+            if drag_left.double_clicked() {
                 ui.set_window_maximized(!ui.window_maximized());
             }
 
-            // Interactive right controls (outside drag_window)
+            // Center cluster: Floating Pill FTS5 Search Bar
+            let placeholder = match self.lang {
+                Lang::En => "Search mail, contacts, attachments...",
+                Lang::Vi => "Tìm kiếm email, liên hệ, tệp đính kèm...",
+            };
+            let clear_tip = match self.lang {
+                Lang::En => "Clear search",
+                Lang::Vi => "Xóa tìm kiếm",
+            };
+            let search_resp = ui
+                .container(
+                    Style::row()
+                        .w(search_w)
+                        .h(32.0)
+                        .rounded(RADIUS_FULL)
+                        .bg(t.glass_search)
+                        .border(1.0, t.glass_border)
+                        .px(12.0)
+                        .items_center()
+                        .gap(SM),
+                )
+                .children(|ui| {
+                    ui.icon(IconName::Search)
+                        .size(14)
+                        .text_color(t.on_surface_muted);
+                    let resp = ui
+                        .text_input(&mut self.search_query)
+                        .unframed()
+                        .small()
+                        .w_fill()
+                        .placeholder(placeholder)
+                        .response();
+                    if !self.search_query.is_empty()
+                        && ui
+                            .button("")
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .tooltip(clear_tip)
+                            .ghost()
+                            .small()
+                            .clicked()
+                    {
+                        self.search_query.clear();
+                    }
+                    ui.container(
+                        Style::row()
+                            .bg(t.toolbar_bg)
+                            .border(1.0, t.glass_border_subtle)
+                            .rounded(5.0)
+                            .px(6.0)
+                            .py(1.0)
+                            .items_center(),
+                    )
+                    .children(|ui| {
+                        ui.text("/")
+                            .text_size(10.0)
+                            .mono()
+                            .text_color(t.on_surface_muted);
+                    });
+                    resp
+                });
+
+            self.search_focused = search_resp.focused();
+            if self.search_query != self.last_sent_query {
+                self.last_sent_query = self.search_query.clone();
+                self.send_cmd(AppCommand::SearchMessages(self.search_query.clone()));
+            }
+
+            // Draggable spacer (right of search)
+            let ((), drag_right) = ui
+                .container(Style::row().w_fill().h_fill())
+                .drag_window()
+                .children_with_response(|_| {});
+            if drag_right.double_clicked() {
+                ui.set_window_maximized(!ui.window_maximized());
+            }
+
+            // Right cluster: Sync Pill + Language Pill + Theme Toggle Pill
             ui.row().items_center().gap(SM).children(|ui| {
+                // Sync Pill
+                let dot_color = if self.status_error.is_some() {
+                    t.error
+                } else if self.is_syncing {
+                    t.primary
+                } else {
+                    t.success_dot
+                };
+                let sync_text = if self.is_syncing {
+                    match self.lang {
+                        Lang::En => "Syncing...".to_string(),
+                        Lang::Vi => "Đang đồng bộ...".to_string(),
+                    }
+                } else if self.status_error.is_some() {
+                    match self.lang {
+                        Lang::En => "Sync error".to_string(),
+                        Lang::Vi => "Lỗi đồng bộ".to_string(),
+                    }
+                } else {
+                    let n = self.messages.len();
+                    match self.lang {
+                        Lang::En => format!("Synced · {n}"),
+                        Lang::Vi => format!("Đã đồng bộ · {n}"),
+                    }
+                };
+                let ((), sync_resp) = ui
+                    .container(
+                        Style::row()
+                            .h(28.0)
+                            .rounded(RADIUS_FULL)
+                            .bg(t.glass_pill)
+                            .border(1.0, t.glass_border)
+                            .px(10.0)
+                            .items_center()
+                            .gap(6.0),
+                    )
+                    .hover(|s| s.bg(t.nav_hover_bg))
+                    .children_with_response(|ui| {
+                        ui.container(
+                            Style::row()
+                                .size(8.0, 8.0)
+                                .rounded(RADIUS_FULL)
+                                .bg(dot_color),
+                        );
+                        ui.text(sync_text)
+                            .text_size(11.0)
+                            .font_medium()
+                            .text_color(t.on_surface)
+                            .tabular_nums(true);
+                        ui.icon(IconName::Refresh)
+                            .size(12)
+                            .text_color(t.on_surface_muted);
+                    });
+                if sync_resp.clicked() && !self.is_syncing {
+                    self.send_cmd(AppCommand::SyncAccount);
+                }
+
+                // Language Pill (EN / VI)
                 ui.container(
                     Style::row()
-                        .bg(t.surface)
-                        .border(1.0, t.outline)
-                        .rounded(RADIUS_DEFAULT)
-                        .p(2.0)
-                        .gap(2.0)
+                        .h(28.0)
+                        .rounded(RADIUS_FULL)
+                        .bg(t.glass_pill)
+                        .border(1.0, t.glass_border)
+                        .px(10.0)
+                        .gap(4.0)
                         .items_center(),
                 )
                 .children(|ui| {
@@ -1074,56 +1295,77 @@ impl SnapMailApp {
                         .size(13)
                         .text_color(t.on_surface_muted);
 
-                    for (lang_val, label) in [(Lang::En, "EN"), (Lang::Vi, "VI")] {
-                        let active = self.lang == lang_val;
-                        let bg = if active { t.primary_tint } else { t.surface };
-                        let fg = if active {
-                            t.primary
-                        } else {
-                            t.on_surface_muted
-                        };
-                        let ((), resp) = ui
-                            .container(
-                                Style::row()
-                                    .bg(bg)
-                                    .rounded(RADIUS_SM)
-                                    .px(6.0)
-                                    .py(2.0)
-                                    .items_center(),
-                            )
-                            .children_with_response(|ui| {
-                                let el = ui.text(label).text_size(11.0).text_color(fg);
-                                if active {
-                                    el.font_semibold();
-                                } else {
-                                    el.font_medium();
-                                }
+                    let en_active = self.lang == Lang::En;
+                    let ((), en_resp) = ui
+                        .container(Style::row().px(2.0).py(1.0).items_center())
+                        .children_with_response(|ui| {
+                            let el = ui.text("EN").text_size(11.0).text_color(if en_active {
+                                t.on_surface
+                            } else {
+                                t.on_surface_muted
                             });
-                        if resp.clicked() {
-                            self.lang = lang_val;
-                        }
+                            if en_active {
+                                el.font_semibold();
+                            } else {
+                                el.font_medium();
+                            }
+                        });
+                    if en_resp.clicked() {
+                        self.lang = Lang::En;
+                    }
+
+                    ui.text("/").text_size(11.0).text_color(t.on_surface_muted);
+
+                    let vi_active = self.lang == Lang::Vi;
+                    let ((), vi_resp) = ui
+                        .container(Style::row().px(2.0).py(1.0).items_center())
+                        .children_with_response(|ui| {
+                            let el = ui.text("VI").text_size(11.0).text_color(if vi_active {
+                                t.on_surface
+                            } else {
+                                t.on_surface_muted
+                            });
+                            if vi_active {
+                                el.font_semibold();
+                            } else {
+                                el.font_medium();
+                            }
+                        });
+                    if vi_resp.clicked() {
+                        self.lang = Lang::Vi;
                     }
                 });
 
-                let toggle_icon = if t.is_dark {
-                    IconName::Sun
+                // Theme Toggle Pill (28x28 circular)
+                let (pill_bg, pill_border, icon_name, icon_color) = if t.is_dark {
+                    (
+                        t.nav_active_bg,
+                        t.nav_active_border,
+                        IconName::Moon,
+                        t.on_primary_tint,
+                    )
                 } else {
-                    IconName::Moon
+                    (
+                        t.glass_pill,
+                        t.glass_border,
+                        IconName::Sun,
+                        t.on_surface_muted,
+                    )
                 };
-                let toggle_tooltip = if t.is_dark {
-                    "Switch to Light Mode"
-                } else {
-                    "Switch to Dark Mode"
-                };
-                if ui
-                    .button("")
-                    .icon(toggle_icon)
-                    .icon_only()
-                    .tooltip(toggle_tooltip)
-                    .ghost()
-                    .small()
-                    .clicked()
-                {
+                let ((), theme_resp) = ui
+                    .container(
+                        Style::row()
+                            .size(28.0, 28.0)
+                            .rounded(RADIUS_FULL)
+                            .bg(pill_bg)
+                            .border(1.0, pill_border)
+                            .center(),
+                    )
+                    .hover(|s| s.bg(t.nav_hover_bg))
+                    .children_with_response(|ui| {
+                        ui.icon(icon_name).size(14).text_color(icon_color);
+                    });
+                if theme_resp.clicked() {
                     self.theme = if t.is_dark {
                         Theme::light()
                     } else {
@@ -1131,55 +1373,11 @@ impl SnapMailApp {
                     };
                     ui.set_theme(self.theme.to_cpui_theme());
                 }
-
-                // 1px vertical separator
-                ui.container(Style::column().w(1.0).h(16.0).bg(t.outline));
-
-                // Window controls: Minimize, Maximize/Restore, Close
-                if ui
-                    .button("")
-                    .icon(IconName::Minus)
-                    .icon_only()
-                    .tooltip("Minimize")
-                    .ghost()
-                    .small()
-                    .clicked()
-                {
-                    ui.minimize_window();
-                }
-
-                let is_max = ui.window_maximized();
-                let max_icon = if is_max {
-                    IconName::WindowRestore
-                } else {
-                    IconName::WindowMaximize
-                };
-                let max_tip = if is_max { "Restore" } else { "Maximize" };
-                if ui
-                    .button("")
-                    .icon(max_icon)
-                    .icon_only()
-                    .tooltip(max_tip)
-                    .ghost()
-                    .small()
-                    .clicked()
-                {
-                    ui.set_window_maximized(!is_max);
-                }
-
-                if ui
-                    .button("")
-                    .icon(IconName::Close)
-                    .icon_only()
-                    .tooltip("Close")
-                    .ghost()
-                    .small()
-                    .clicked()
-                {
-                    ui.request_close();
-                }
             });
         });
+
+        // Subtle 1px bottom border under titlebar
+        ui.container(Style::row().w_fill().h(1.0).bg(t.glass_border_subtle));
     }
 
     fn folder_counts(&self, slug: &str) -> (usize, usize) {
@@ -1194,7 +1392,6 @@ impl SnapMailApp {
         let t = self.theme;
         let mut next_nav: Option<NavTarget> = None;
         let mut open_compose = false;
-        let mut do_sync = false;
         let mut create_folder_name: Option<String> = None;
         let mut create_label_req: Option<(String, String)> = None;
         let mut open_settings = false;
@@ -1203,390 +1400,472 @@ impl SnapMailApp {
             Style::column()
                 .w(SIDEBAR_WIDTH)
                 .h_fill()
-                .bg(t.surface_sidebar)
-                .p(MD)
-                .gap(SM),
+                .bg(t.glass_sidebar)
+                .border(1.0, t.glass_border)
+                .rounded(RADIUS_XL)
+                .p(1.0)
+                .overflow_hidden(),
         )
         .children(|ui| {
-            // Primary + Compose button
-            let compose_label = match self.lang {
-                Lang::En => "Compose",
-                Lang::Vi => "Soạn thư",
-            };
-            if ui
-                .button(compose_label)
-                .icon(IconName::Plus)
-                .primary()
-                .w_fill()
-                .clicked()
-            {
-                open_compose = true;
-            }
-
-            // Compact Sync Now button + status line
-            let sync_label = match (self.is_syncing, self.lang) {
-                (true, Lang::En) => "Syncing...",
-                (true, Lang::Vi) => "Đang đồng bộ...",
-                (false, Lang::En) => "Sync Now",
-                (false, Lang::Vi) => "Đồng bộ ngay",
-            };
-            let sync_btn = ui
-                .button(sync_label)
-                .icon(IconName::Refresh)
-                .outline()
-                .small()
-                .w_fill()
-                .loading(self.is_syncing);
-            if sync_btn.clicked() && !self.is_syncing {
-                do_sync = true;
-            }
-
-            let status_color = if self.status_error.is_some() {
-                t.error
-            } else {
-                t.on_surface_muted
-            };
-            ui.text(self.sync_status_label())
-                .text_size(11.0)
-                .text_color(status_color)
-                .tabular_nums(true)
-                .truncate();
-
-            ui.separator();
-
-            // Scrollable navigation: System Folders, Custom Folders, Labels
-            let inbox_unread = self.folder_counts(FOLDER_INBOX).0;
-            let drafts_count = self.drafts.len();
-            let trash_total = self.folder_counts(FOLDER_TRASH).1;
-            let custom_folders: Vec<Folder> = self
-                .folders
-                .iter()
-                .filter(|f| !f.is_system)
-                .cloned()
-                .collect();
-            let labels_list = self.labels.clone();
-
-            ui.scroll()
-                .h_fill()
-                .w_fill()
-                .scrollbar(Scrollbar::Hover)
-                .children(|ui| {
-                    ui.container(Style::column().w_fill().px(6.0).py(4.0).gap(2.0)).children(|ui| {
-                        let system_items: Vec<(NavTarget, IconName, &str, Option<usize>)> = vec![
-                            (
-                                NavTarget::Folder(FOLDER_INBOX.to_string()),
-                                IconName::Inbox,
-                                self.system_folder_label(FOLDER_INBOX),
-                                (inbox_unread > 0).then_some(inbox_unread),
-                            ),
-                            (
-                                NavTarget::Starred,
-                                IconName::Star,
-                                match self.lang {
-                                    Lang::En => "Starred",
-                                    Lang::Vi => "Có gắn sao",
-                                },
-                                None,
-                            ),
-                            (
-                                NavTarget::Folder(FOLDER_SENT.to_string()),
-                                IconName::Send,
-                                self.system_folder_label(FOLDER_SENT),
-                                None,
-                            ),
-                            (
-                                NavTarget::Folder(FOLDER_DRAFTS.to_string()),
-                                IconName::FileText,
-                                self.system_folder_label(FOLDER_DRAFTS),
-                                (drafts_count > 0).then_some(drafts_count),
-                            ),
-                            (
-                                NavTarget::Folder(FOLDER_ARCHIVE.to_string()),
-                                IconName::Archive,
-                                self.system_folder_label(FOLDER_ARCHIVE),
-                                None,
-                            ),
-                            (
-                                NavTarget::Folder(FOLDER_TRASH.to_string()),
-                                IconName::Trash,
-                                self.system_folder_label(FOLDER_TRASH),
-                                (trash_total > 0).then_some(trash_total),
-                            ),
-                        ];
-
-                        for (target, icon, label, badge) in system_items {
-                            let active = self.active_nav == target;
-                            if sidebar_nav_row(ui, t, icon, None, label, badge, active) {
-                                next_nav = Some(target);
+            ui.container(
+                Style::column()
+                    .fill()
+                    .bg(t.glass_sidebar)
+                    .rounded(RADIUS_XL - 1.0)
+                    .p(MD)
+                    .gap(SM)
+                    .overflow_hidden(),
+            )
+            .children(|ui| {
+                // Luminous Indigo + Compose button
+                let compose_label = match self.lang {
+                    Lang::En => "Compose",
+                    Lang::Vi => "Soạn thư",
+                };
+                let ((), compose_resp) = ui
+                    .container(
+                        Style::row()
+                            .w_fill()
+                            .h(40.0)
+                            .rounded(RADIUS_LG)
+                            .bg(t.compose_btn_bg)
+                            .px(12.0)
+                            .items_center()
+                            .justify_between(),
+                    )
+                    .hover(|s| s.bg(t.compose_btn_hover))
+                    .children_with_response(|ui| {
+                        ui.row().items_center().gap(SM).children(|ui| {
+                            if let Some(bmp) = self.icons.compose_plus.as_ref() {
+                                ui.image(bmp).size(20.0, 20.0).alt("Compose");
+                            } else {
+                                ui.icon(IconName::Plus)
+                                    .size(16)
+                                    .text_color(Color::hex(0xFFFFFF));
                             }
-                        }
-
-                        // FOLDERS section
+                            ui.text(compose_label)
+                                .text_size(13.0)
+                                .font_semibold()
+                                .text_color(Color::hex(0xFFFFFF));
+                        });
                         ui.container(
                             Style::row()
-                                .w_fill()
-                                .pt(MD)
-                                .pb(XS)
+                                .bg(t.compose_kbd_bg)
+                                .rounded(6.0)
                                 .px(6.0)
-                                .items_center()
-                                .justify_between(),
+                                .py(2.0)
+                                .items_center(),
                         )
                         .children(|ui| {
-                            let hdr = match self.lang {
-                                Lang::En => "FOLDERS",
-                                Lang::Vi => "THƯ MỤC",
-                            };
-                            ui.text(hdr).text_size(11.0).font_semibold().muted();
-                            let add_tip = match self.lang {
-                                Lang::En => "New folder",
-                                Lang::Vi => "Thư mục mới",
-                            };
-                            if ui
-                                .button("")
-                                .icon(IconName::Plus)
-                                .icon_only()
-                                .tooltip(add_tip)
-                                .ghost()
-                                .small()
-                                .clicked()
-                            {
-                                self.show_new_folder_input = !self.show_new_folder_input;
-                                self.new_folder_name.clear();
-                                if self.show_new_folder_input {
-                                    self.focus_new_folder_input = true;
-                                    self.show_new_label_input = false;
-                                    self.focus_new_label_input = false;
-                                }
-                            }
+                            ui.text("Ctrl+N")
+                                .text_size(10.0)
+                                .mono()
+                                .text_color(Color::hex(0xFFFFFF));
                         });
-
-                        if self.show_new_folder_input {
-                            let ph = match self.lang {
-                                Lang::En => "Folder name...",
-                                Lang::Vi => "Tên thư mục...",
-                            };
-                            ui.row().w_fill().gap(XS).items_center().children(|ui| {
-                                let resp = ui
-                                    .text_input(&mut self.new_folder_name)
-                                    .small()
-                                    .w_fill()
-                                    .placeholder(ph)
-                                    .response();
-                                if self.focus_new_folder_input {
-                                    ui.focus(&resp);
-                                    self.focus_new_folder_input = false;
-                                }
-                                let ok_tip = match self.lang {
-                                    Lang::En => "Create folder",
-                                    Lang::Vi => "Tạo thư mục",
-                                };
-                                let cancelled = resp.focused() && ui.take_key(Key::Escape);
-                                let submitted = resp.focused() && ui.take_key(Key::Enter);
-                                if cancelled {
-                                    self.show_new_folder_input = false;
-                                    self.new_folder_name.clear();
-                                } else if submitted
-                                    || ui
-                                        .button("")
-                                        .icon(IconName::Check)
-                                        .icon_only()
-                                        .tooltip(ok_tip)
-                                        .ghost()
-                                        .small()
-                                        .clicked()
-                                {
-                                    let trimmed = self.new_folder_name.trim().to_string();
-                                    if !trimmed.is_empty() {
-                                        create_folder_name = Some(trimmed);
-                                    }
-                                    self.show_new_folder_input = false;
-                                    self.new_folder_name.clear();
-                                }
-                            });
-                        }
-
-                        for folder in &custom_folders {
-                            let target = NavTarget::Folder(folder.slug.clone());
-                            let active = self.active_nav == target;
-                            let badge = (folder.unread_count > 0).then_some(folder.unread_count);
-                            if sidebar_nav_row(
-                                ui,
-                                t,
-                                IconName::Folder,
-                                None,
-                                &folder.name,
-                                badge,
-                                active,
-                            ) {
-                                next_nav = Some(target);
-                            }
-                        }
-
-                        // LABELS section
-                        ui.container(
-                            Style::row()
-                                .w_fill()
-                                .pt(MD)
-                                .pb(XS)
-                                .px(6.0)
-                                .items_center()
-                                .justify_between(),
-                        )
-                        .children(|ui| {
-                            let hdr = match self.lang {
-                                Lang::En => "LABELS",
-                                Lang::Vi => "NHÃN",
-                            };
-                            ui.text(hdr).text_size(11.0).font_semibold().muted();
-                            let add_tip = match self.lang {
-                                Lang::En => "New label",
-                                Lang::Vi => "Nhãn mới",
-                            };
-                            if ui
-                                .button("")
-                                .icon(IconName::Plus)
-                                .icon_only()
-                                .tooltip(add_tip)
-                                .ghost()
-                                .small()
-                                .clicked()
-                            {
-                                self.show_new_label_input = !self.show_new_label_input;
-                                self.new_label_name.clear();
-                                if self.show_new_label_input {
-                                    self.focus_new_label_input = true;
-                                    self.show_new_folder_input = false;
-                                    self.focus_new_folder_input = false;
-                                }
-                            }
-                        });
-
-                        if self.show_new_label_input {
-                            let ph = match self.lang {
-                                Lang::En => "Label name...",
-                                Lang::Vi => "Tên nhãn...",
-                            };
-                            ui.row().w_fill().gap(XS).items_center().children(|ui| {
-                                let resp = ui
-                                    .text_input(&mut self.new_label_name)
-                                    .small()
-                                    .w_fill()
-                                    .placeholder(ph)
-                                    .response();
-                                if self.focus_new_label_input {
-                                    ui.focus(&resp);
-                                    self.focus_new_label_input = false;
-                                }
-                                let ok_tip = match self.lang {
-                                    Lang::En => "Create label",
-                                    Lang::Vi => "Tạo nhãn",
-                                };
-                                let cancelled = resp.focused() && ui.take_key(Key::Escape);
-                                let submitted = resp.focused() && ui.take_key(Key::Enter);
-                                if cancelled {
-                                    self.show_new_label_input = false;
-                                    self.new_label_name.clear();
-                                } else if submitted
-                                    || ui
-                                        .button("")
-                                        .icon(IconName::Check)
-                                        .icon_only()
-                                        .tooltip(ok_tip)
-                                        .ghost()
-                                        .small()
-                                        .clicked()
-                                {
-                                    let trimmed = self.new_label_name.trim().to_string();
-                                    if !trimmed.is_empty() {
-                                        let color_hex = LABEL_PALETTE
-                                            [self.new_label_color_idx % LABEL_PALETTE.len()]
-                                        .to_string();
-                                        self.new_label_color_idx =
-                                            self.new_label_color_idx.wrapping_add(1);
-                                        create_label_req = Some((trimmed, color_hex));
-                                    }
-                                    self.show_new_label_input = false;
-                                    self.new_label_name.clear();
-                                }
-                            });
-                        }
-
-                        for lbl in &labels_list {
-                            let target = NavTarget::Label(lbl.id.clone());
-                            let active = self.active_nav == target;
-                            let dot_color = parse_hex_color(&lbl.color_hex);
-                            let badge = (lbl.message_count > 0).then_some(lbl.message_count);
-                            if sidebar_nav_row(
-                                ui,
-                                t,
-                                IconName::Tag,
-                                Some(dot_color),
-                                &lbl.name,
-                                badge,
-                                active,
-                            ) {
-                                next_nav = Some(target);
-                            }
-                        }
                     });
-                });
+                if compose_resp.clicked() {
+                    open_compose = true;
+                }
 
-            ui.separator();
+                // Scrollable navigation: System Folders, Custom Folders, Labels
+                let inbox_unread = self.folder_counts(FOLDER_INBOX).0;
+                let drafts_count = self.drafts.len();
+                let trash_total = self.folder_counts(FOLDER_TRASH).1;
+                let custom_folders: Vec<Folder> = self
+                    .folders
+                    .iter()
+                    .filter(|f| !f.is_system)
+                    .cloned()
+                    .collect();
+                let labels_list = self.labels.clone();
 
-            // Bottom pinned footer: account pill + Settings gear button
-            ui.row()
-                .w_fill()
-                .items_center()
-                .justify_between()
-                .gap(XS)
+                ui.scroll()
+                    .h_fill()
+                    .w_fill()
+                    .scrollbar(Scrollbar::Hover)
+                    .children(|ui| {
+                        ui.container(Style::column().w_fill().py(4.0).gap(2.0)).children(|ui| {
+                            let system_items: Vec<(NavTarget, &str, IconName, &str, Option<usize>, bool)> = vec![
+                                (
+                                    NavTarget::Folder(FOLDER_INBOX.to_string()),
+                                    "inbox",
+                                    IconName::Inbox,
+                                    self.system_folder_label(FOLDER_INBOX),
+                                    (inbox_unread > 0).then_some(inbox_unread),
+                                    true,
+                                ),
+                                (
+                                    NavTarget::Starred,
+                                    "starred",
+                                    IconName::Star,
+                                    match self.lang {
+                                        Lang::En => "Starred",
+                                        Lang::Vi => "Có gắn sao",
+                                    },
+                                    None,
+                                    false,
+                                ),
+                                (
+                                    NavTarget::Folder(FOLDER_SENT.to_string()),
+                                    "sent",
+                                    IconName::Send,
+                                    self.system_folder_label(FOLDER_SENT),
+                                    None,
+                                    false,
+                                ),
+                                (
+                                    NavTarget::Folder(FOLDER_DRAFTS.to_string()),
+                                    "drafts",
+                                    IconName::FileText,
+                                    self.system_folder_label(FOLDER_DRAFTS),
+                                    (drafts_count > 0).then_some(drafts_count),
+                                    false,
+                                ),
+                                (
+                                    NavTarget::Folder(FOLDER_ARCHIVE.to_string()),
+                                    "archive",
+                                    IconName::Archive,
+                                    self.system_folder_label(FOLDER_ARCHIVE),
+                                    None,
+                                    false,
+                                ),
+                                (
+                                    NavTarget::Folder(FOLDER_TRASH.to_string()),
+                                    "trash",
+                                    IconName::Trash,
+                                    self.system_folder_label(FOLDER_TRASH),
+                                    (trash_total > 0).then_some(trash_total),
+                                    false,
+                                ),
+                            ];
+
+                            for (target, slug, icon, label, badge, primary_badge) in system_items {
+                                let active = self.active_nav == target;
+                                let soft_icon = self.icons.system_folder(slug);
+                                if sidebar_nav_row(
+                                    ui,
+                                    t,
+                                    soft_icon,
+                                    icon,
+                                    label,
+                                    badge,
+                                    primary_badge,
+                                    active,
+                                ) {
+                                    next_nav = Some(target);
+                                }
+                            }
+
+                            // FOLDERS section
+                            ui.container(
+                                Style::row()
+                                    .w_fill()
+                                    .pt(MD)
+                                    .pb(XS)
+                                    .px(8.0)
+                                    .items_center()
+                                    .justify_between(),
+                            )
+                            .children(|ui| {
+                                let hdr = match self.lang {
+                                    Lang::En => "FOLDERS",
+                                    Lang::Vi => "THƯ MỤC",
+                                };
+                                ui.text(hdr)
+                                    .text_size(11.0)
+                                    .font_semibold()
+                                    .text_color(t.on_surface_muted);
+                                let add_tip = match self.lang {
+                                    Lang::En => "New folder",
+                                    Lang::Vi => "Thư mục mới",
+                                };
+                                if ui
+                                    .button("")
+                                    .icon(IconName::Plus)
+                                    .icon_only()
+                                    .tooltip(add_tip)
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    self.show_new_folder_input = !self.show_new_folder_input;
+                                    self.new_folder_name.clear();
+                                    if self.show_new_folder_input {
+                                        self.focus_new_folder_input = true;
+                                        self.show_new_label_input = false;
+                                        self.focus_new_label_input = false;
+                                    }
+                                }
+                            });
+
+                            if self.show_new_folder_input {
+                                let ph = match self.lang {
+                                    Lang::En => "Folder name...",
+                                    Lang::Vi => "Tên thư mục...",
+                                };
+                                ui.container(Style::row().w_fill().px(2.0).py(2.0).gap(XS).items_center())
+                                    .children(|ui| {
+                                        let resp = ui
+                                            .text_input(&mut self.new_folder_name)
+                                            .small()
+                                            .w_fill()
+                                            .placeholder(ph)
+                                            .response();
+                                        if self.focus_new_folder_input {
+                                            ui.focus(&resp);
+                                            self.focus_new_folder_input = false;
+                                        }
+                                        let ok_tip = match self.lang {
+                                            Lang::En => "Create folder",
+                                            Lang::Vi => "Tạo thư mục",
+                                        };
+                                        let cancelled = resp.focused() && ui.take_key(Key::Escape);
+                                        let submitted = resp.focused() && ui.take_key(Key::Enter);
+                                        if cancelled {
+                                            self.show_new_folder_input = false;
+                                            self.new_folder_name.clear();
+                                        } else if submitted
+                                            || ui
+                                                .button("")
+                                                .icon(IconName::Check)
+                                                .icon_only()
+                                                .tooltip(ok_tip)
+                                                .ghost()
+                                                .small()
+                                                .clicked()
+                                        {
+                                            let trimmed = self.new_folder_name.trim().to_string();
+                                            if !trimmed.is_empty() {
+                                                create_folder_name = Some(trimmed);
+                                            }
+                                            self.show_new_folder_input = false;
+                                            self.new_folder_name.clear();
+                                        }
+                                    });
+                            }
+
+                            for (idx, folder) in custom_folders.iter().enumerate() {
+                                let target = NavTarget::Folder(folder.slug.clone());
+                                let active = self.active_nav == target;
+                                let badge = (folder.unread_count > 0).then_some(folder.unread_count);
+                                if sidebar_nav_row(
+                                    ui,
+                                    t,
+                                    self.icons.custom_folder(idx),
+                                    IconName::Folder,
+                                    &folder.name,
+                                    badge,
+                                    false,
+                                    active,
+                                ) {
+                                    next_nav = Some(target);
+                                }
+                            }
+
+                            // LABELS section
+                            ui.container(
+                                Style::row()
+                                    .w_fill()
+                                    .pt(MD)
+                                    .pb(XS)
+                                    .px(8.0)
+                                    .items_center()
+                                    .justify_between(),
+                            )
+                            .children(|ui| {
+                                let hdr = match self.lang {
+                                    Lang::En => "LABELS",
+                                    Lang::Vi => "NHÃN",
+                                };
+                                ui.text(hdr)
+                                    .text_size(11.0)
+                                    .font_semibold()
+                                    .text_color(t.on_surface_muted);
+                                let add_tip = match self.lang {
+                                    Lang::En => "New label",
+                                    Lang::Vi => "Nhãn mới",
+                                };
+                                if ui
+                                    .button("")
+                                    .icon(IconName::Plus)
+                                    .icon_only()
+                                    .tooltip(add_tip)
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    self.show_new_label_input = !self.show_new_label_input;
+                                    self.new_label_name.clear();
+                                    if self.show_new_label_input {
+                                        self.focus_new_label_input = true;
+                                        self.show_new_folder_input = false;
+                                        self.focus_new_folder_input = false;
+                                    }
+                                }
+                            });
+
+                            if self.show_new_label_input {
+                                let ph = match self.lang {
+                                    Lang::En => "Label name...",
+                                    Lang::Vi => "Tên nhãn...",
+                                };
+                                ui.container(Style::row().w_fill().px(2.0).py(2.0).gap(XS).items_center())
+                                    .children(|ui| {
+                                        let resp = ui
+                                            .text_input(&mut self.new_label_name)
+                                            .small()
+                                            .w_fill()
+                                            .placeholder(ph)
+                                            .response();
+                                        if self.focus_new_label_input {
+                                            ui.focus(&resp);
+                                            self.focus_new_label_input = false;
+                                        }
+                                        let ok_tip = match self.lang {
+                                            Lang::En => "Create label",
+                                            Lang::Vi => "Tạo nhãn",
+                                        };
+                                        let cancelled = resp.focused() && ui.take_key(Key::Escape);
+                                        let submitted = resp.focused() && ui.take_key(Key::Enter);
+                                        if cancelled {
+                                            self.show_new_label_input = false;
+                                            self.new_label_name.clear();
+                                        } else if submitted
+                                            || ui
+                                                .button("")
+                                                .icon(IconName::Check)
+                                                .icon_only()
+                                                .tooltip(ok_tip)
+                                                .ghost()
+                                                .small()
+                                                .clicked()
+                                        {
+                                            let trimmed = self.new_label_name.trim().to_string();
+                                            if !trimmed.is_empty() {
+                                                let color_hex = LABEL_PALETTE
+                                                    [self.new_label_color_idx % LABEL_PALETTE.len()]
+                                                .to_string();
+                                                self.new_label_color_idx =
+                                                    self.new_label_color_idx.wrapping_add(1);
+                                                create_label_req = Some((trimmed, color_hex));
+                                            }
+                                            self.show_new_label_input = false;
+                                            self.new_label_name.clear();
+                                        }
+                                    });
+                            }
+
+                            for lbl in &labels_list {
+                                let target = NavTarget::Label(lbl.id.clone());
+                                let active = self.active_nav == target;
+                                let badge = (lbl.message_count > 0).then_some(lbl.message_count);
+                                if sidebar_nav_row(
+                                    ui,
+                                    t,
+                                    self.icons.label_gem(&lbl.color_hex),
+                                    IconName::Tag,
+                                    &lbl.name,
+                                    badge,
+                                    false,
+                                    active,
+                                ) {
+                                    next_nav = Some(target);
+                                }
+                            }
+                        });
+                    });
+
+                // Subtle bottom divider
+                ui.container(Style::row().w_fill().h(1.0).bg(t.glass_border_subtle));
+
+                // Bottom Frosted User Profile Pill
+                let display_name = self
+                    .account_display_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        self.account_email
+                            .split('@')
+                            .next()
+                            .unwrap_or("SnapMail User")
+                    });
+                let initials = avatar_initials(display_name);
+
+                ui.container(
+                    Style::row()
+                        .w_fill()
+                        .rounded(RADIUS_LG)
+                        .bg(t.glass_pill)
+                        .border(1.0, t.glass_border_subtle)
+                        .p(8.0)
+                        .gap(10.0)
+                        .items_center(),
+                )
                 .children(|ui| {
                     ui.container(
                         Style::row()
-                            .w(156.0)
-                            .bg(t.surface)
-                            .border(1.0, t.outline)
-                            .rounded(RADIUS_DEFAULT)
-                            .px(SM)
-                            .py(6.0)
-                            .gap(6.0)
-                            .items_center(),
+                            .size(32.0, 32.0)
+                            .rounded(RADIUS_FULL)
+                            .bg(t.primary)
+                            .center(),
                     )
                     .children(|ui| {
-                        ui.container(
-                            Style::row()
-                                .size(7.0, 7.0)
-                                .rounded(RADIUS_FULL)
-                                .bg(t.primary),
-                        );
-                        ui.text(&self.account_email)
-                            .text_size(MONO_SM)
-                            .mono()
-                            .truncate();
+                        ui.text(initials)
+                            .text_size(12.0)
+                            .font_semibold()
+                            .text_color(Color::hex(0xFFFFFF));
                     });
 
-                    let settings_tip = match self.lang {
-                        Lang::En => "Settings",
-                        Lang::Vi => "Cài đặt",
-                    };
-                    if ui
-                        .button("")
-                        .icon(IconName::Gear)
-                        .icon_only()
-                        .tooltip(settings_tip)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        open_settings = true;
-                    }
+                    ui.column().w_fill().gap(1.0).children(|ui| {
+                        ui.text(display_name)
+                            .text_size(12.0)
+                            .font_semibold()
+                            .text_color(t.on_surface)
+                            .truncate();
+                        ui.text(&self.account_email)
+                            .text_size(11.0)
+                            .text_color(t.on_surface_muted)
+                            .truncate();
+                    });
                 });
+
+                // Settings row with Soft 3D gear icon
+                let settings_label = match self.lang {
+                    Lang::En => "Settings",
+                    Lang::Vi => "Cài đặt",
+                };
+                let ((), settings_resp) = ui
+                    .container(
+                        Style::row()
+                            .w_fill()
+                            .h(36.0)
+                            .px(10.0)
+                            .rounded(RADIUS_LG)
+                            .items_center()
+                            .gap(10.0),
+                    )
+                    .hover(|s| s.bg(t.nav_hover_bg))
+                    .children_with_response(|ui| {
+                        if let Some(bmp) = self.icons.settings.as_ref() {
+                            ui.image(bmp).size(20.0, 20.0).alt(settings_label);
+                        } else {
+                            ui.icon(IconName::Gear)
+                                .size(16)
+                                .text_color(t.on_surface_muted);
+                        }
+                        ui.text(settings_label)
+                            .text_size(13.0)
+                            .font_medium()
+                            .text_color(t.on_surface_muted);
+                    });
+                if settings_resp.clicked() {
+                    open_settings = true;
+                }
+            });
         });
 
         if open_compose {
             self.open_compose_modal();
-        }
-        if do_sync && !self.is_syncing {
-            self.send_cmd(AppCommand::SyncAccount);
         }
         if let Some(name) = create_folder_name {
             self.send_cmd(AppCommand::CreateFolder(name));
@@ -1617,614 +1896,617 @@ impl SnapMailApp {
             Style::column()
                 .w(LIST_PANE_WIDTH)
                 .h_fill()
-                .bg(t.surface),
+                .bg(t.glass_list_pane)
+                .border(1.0, t.glass_border)
+                .rounded(RADIUS_XL)
+                .p(1.0)
+                .overflow_hidden(),
         )
         .children(|ui| {
-            // Top search bar (48px height, aligned with Right Pane top toolbar)
-            let placeholder = match self.lang {
-                Lang::En => "Search emails (FTS5)...",
-                Lang::Vi => "Tìm kiếm email (FTS5)...",
-            };
-            let search_resp = ui
-                .container(
-                    Style::row()
-                        .w_fill()
-                        .h(48.0)
-                        .px(MD)
-                        .items_center(),
-                )
-                .children(|ui| {
-                    ui.text_input(&mut self.search_query)
-                        .placeholder(placeholder)
-                        .icon(IconName::Search)
-                        .clearable()
-                        .w_fill()
-                        .response()
-                });
-
-            if self.search_query != self.last_sent_query {
-                self.last_sent_query = self.search_query.clone();
-                self.send_cmd(AppCommand::SearchMessages(self.search_query.clone()));
-            }
-
-            ui.separator();
-
-            // Active folder/label title + count + Empty Trash button
-            let visible_indices = self.visible_message_indices();
-            let item_count = if is_drafts_view {
-                self.drafts.len()
-            } else {
-                visible_indices.len()
-            };
-            let count_label = match self.lang {
-                Lang::En => format!("{item_count} messages"),
-                Lang::Vi => format!("{item_count} thư"),
-            };
-
             ui.container(
-                Style::row()
-                    .w_fill()
-                    .px(LG)
-                    .py(SM)
-                    .items_center()
-                    .justify_between()
-                    .gap(SM),
+                Style::column()
+                    .fill()
+                    .bg(t.glass_list_pane)
+                    .rounded(RADIUS_XL - 1.0)
+                    .p(MD)
+                    .gap(SM)
+                    .overflow_hidden(),
             )
             .children(|ui| {
-                ui.text(self.active_nav_title())
-                    .text_size(TITLE_MD)
-                    .font_semibold()
-                    .truncate();
+                // Header row: active folder title + count + Empty Trash button
+                let visible_indices = self.visible_message_indices();
+                let item_count = if is_drafts_view {
+                    self.drafts.len()
+                } else {
+                    visible_indices.len()
+                };
+                let count_label = match self.lang {
+                    Lang::En => format!("{item_count} messages"),
+                    Lang::Vi => format!("{item_count} thư"),
+                };
 
-                ui.row().items_center().gap(SM).children(|ui| {
-                    if is_trash_view && !self.messages.is_empty() {
-                        let empty_btn_label = match self.lang {
-                            Lang::En => "Empty Trash",
-                            Lang::Vi => "Dọn thùng rác",
-                        };
-                        if ui.button(empty_btn_label).outline().small().clicked() {
-                            do_empty_trash = true;
-                        }
-                    }
-                    ui.text(count_label)
-                        .text_size(LABEL_SM)
-                        .muted()
-                        .tabular_nums(true);
-                });
-            });
-
-            // Filter pills (All, Unread, Attachments)
-            if !is_drafts_view {
                 ui.container(
                     Style::row()
                         .w_fill()
-                        .px(LG)
-                        .pb(SM)
+                        .px(4.0)
+                        .py(2.0)
                         .items_center()
-                        .gap(6.0),
+                        .justify_between()
+                        .gap(SM),
                 )
                 .children(|ui| {
-                    let pills = [
-                        (
-                            ListFilterPill::All,
-                            match self.lang {
-                                Lang::En => "All",
-                                Lang::Vi => "Tất cả",
-                            },
-                        ),
-                        (
-                            ListFilterPill::Unread,
-                            match self.lang {
-                                Lang::En => "Unread",
-                                Lang::Vi => "Chưa đọc",
-                            },
-                        ),
-                        (
-                            ListFilterPill::Attachments,
-                            match self.lang {
-                                Lang::En => "Attachments",
-                                Lang::Vi => "Đính kèm",
-                            },
-                        ),
-                    ];
-                    for (pill, label) in pills {
-                        let active = self.list_pill == pill;
-                        let bg = if active {
-                            t.primary_tint
-                        } else {
-                            t.surface_sidebar
-                        };
-                        let border = if active { t.primary } else { t.outline };
-                        let fg = if active {
-                            t.on_primary_tint
-                        } else {
-                            t.on_surface_muted
-                        };
-                        let ((), resp) = ui
-                            .container(
-                                Style::row()
-                                    .bg(bg)
-                                    .border(1.0, border)
-                                    .rounded(RADIUS_FULL)
-                                    .px(10.0)
-                                    .py(3.0)
-                                    .items_center(),
-                            )
-                            .hover(|s| {
-                                if active {
-                                    s.bg(t.primary_tint)
-                                } else {
-                                    s.bg(t.surface_hover)
-                                }
-                            })
-                            .children_with_response(|ui| {
-                                let el = ui.text(label).text_size(LABEL_SM).text_color(fg);
-                                if active {
-                                    el.font_semibold();
-                                } else {
-                                    el.font_medium();
-                                }
-                            });
-                        if resp.clicked() && !active {
-                            next_pill = Some(pill);
+                    ui.text(self.active_nav_title())
+                        .text_size(18.0)
+                        .font_semibold()
+                        .text_color(t.on_surface)
+                        .truncate();
+
+                    ui.row().items_center().gap(SM).children(|ui| {
+                        if is_trash_view && !self.messages.is_empty() {
+                            let empty_btn_label = match self.lang {
+                                Lang::En => "Empty Trash",
+                                Lang::Vi => "Dọn thùng rác",
+                            };
+                            if ui.button(empty_btn_label).outline().small().clicked() {
+                                do_empty_trash = true;
+                            }
                         }
-                    }
+                        ui.text(count_label)
+                            .text_size(12.0)
+                            .mono()
+                            .text_color(t.on_surface_muted)
+                            .tabular_nums(true);
+                    });
                 });
-            }
 
-            ui.separator();
-
-            if is_drafts_view {
-                let mut draft_list: Vec<Draft> = self.drafts.values().cloned().collect();
-                draft_list.sort_by(|a, b| b.updated_ts.cmp(&a.updated_ts));
-
-                if draft_list.is_empty() {
-                    let empty_msg = match self.lang {
-                        Lang::En => "No drafts saved",
-                        Lang::Vi => "Chưa có thư nháp",
-                    };
-                    ui.container(Style::column().fill().items_center().justify_center().p(XL))
-                        .children(|ui| {
-                            ui.text(empty_msg).text_size(BODY_SM).muted();
-                        });
-                } else {
-                    ui.scroll()
-                        .h_fill()
-                        .w_fill()
-                        .scrollbar(Scrollbar::Hover)
-                        .children(|ui| {
-                            for draft in &draft_list {
-                                let to_disp = if draft.to_addrs.trim().is_empty() {
-                                    match self.lang {
-                                        Lang::En => "(No recipient)".to_string(),
-                                        Lang::Vi => "(Chưa có người nhận)".to_string(),
+                // Segmented Frosted Pill Filter Bar (All | Unread | Attachments)
+                if !is_drafts_view {
+                    ui.container(
+                        Style::row()
+                            .w_fill()
+                            .rounded(RADIUS_LG)
+                            .p(4.0)
+                            .bg(t.toolbar_bg)
+                            .border(1.0, t.glass_border_subtle)
+                            .gap(4.0)
+                            .items_center(),
+                    )
+                    .children(|ui| {
+                        let pills = [
+                            (
+                                ListFilterPill::All,
+                                match self.lang {
+                                    Lang::En => "All",
+                                    Lang::Vi => "Tất cả",
+                                },
+                            ),
+                            (
+                                ListFilterPill::Unread,
+                                match self.lang {
+                                    Lang::En => "Unread",
+                                    Lang::Vi => "Chưa đọc",
+                                },
+                            ),
+                            (
+                                ListFilterPill::Attachments,
+                                match self.lang {
+                                    Lang::En => "Attachments",
+                                    Lang::Vi => "Đính kèm",
+                                },
+                            ),
+                        ];
+                        for (pill, label) in pills {
+                            let active = self.list_pill == pill;
+                            let bg = if active {
+                                t.toolbar_btn_elevated
+                            } else {
+                                t.toolbar_bg
+                            };
+                            let fg = if active {
+                                t.on_surface
+                            } else {
+                                t.on_surface_muted
+                            };
+                            let ((), resp) = ui
+                                .container(
+                                    Style::row()
+                                        .w_fill()
+                                        .bg(bg)
+                                        .rounded(8.0)
+                                        .py(5.0)
+                                        .px(8.0)
+                                        .items_center()
+                                        .justify_center(),
+                                )
+                                .hover(|s| {
+                                    if active {
+                                        s.bg(t.toolbar_btn_elevated)
+                                    } else {
+                                        s.bg(t.nav_hover_bg)
                                     }
-                                } else {
-                                    format!("To: {}", draft.to_addrs)
-                                };
-                                let subj_disp = if draft.subject.trim().is_empty() {
-                                    match self.lang {
-                                        Lang::En => "(No subject)".to_string(),
-                                        Lang::Vi => "(Không có tiêu đề)".to_string(),
-                                    }
-                                } else {
-                                    draft.subject.clone()
-                                };
-                                let ((), resp) = ui.key(&draft.id, |ui| {
-                                    ui.container(
-                                        Style::column()
-                                            .w_fill()
-                                            .bg(t.surface)
-                                            .px(LG)
-                                            .py(MD)
-                                            .gap(XS),
-                                    )
-                                    .hover(|s| s.bg(t.surface_hover))
-                                    .children_with_response(|ui| {
-                                        ui.row()
-                                            .w_fill()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(SM)
-                                            .children(|ui| {
-                                                ui.text(to_disp)
-                                                    .text_size(TITLE_SM)
-                                                    .font_semibold()
-                                                    .truncate();
-                                                ui.text(format_short_date(
-                                                    draft.updated_ts,
-                                                    self.lang,
-                                                ))
-                                                .text_size(LABEL_SM)
-                                                .muted()
-                                                .tabular_nums(true);
-                                            });
-                                        ui.text(subj_disp)
-                                            .text_size(LABEL_MD)
-                                            .font_medium()
-                                            .truncate();
-                                        ui.text(clean_snippet_text(&draft.body))
-                                            .text_size(BODY_SM)
-                                            .muted()
-                                            .truncate();
-                                    })
-                                });
-                                if resp.clicked() {
-                                    open_draft = Some(draft.clone());
-                                }
-                                ui.separator();
-                            }
-                        });
-                }
-            } else {
-                if visible_indices.is_empty() {
-                    let empty_msg = match self.lang {
-                        Lang::En => "No messages found",
-                        Lang::Vi => "Không có thư nào",
-                    };
-                    ui.container(Style::column().fill().items_center().justify_center().p(XL))
-                        .children(|ui| {
-                            ui.text(empty_msg).text_size(BODY_SM).muted();
-                        });
-                } else {
-                    let threaded_rows = build_threaded_rows(
-                        &self.messages,
-                        &visible_indices,
-                        &self.collapsed_threads,
-                    );
-
-                    if !search_resp.focused() && !threaded_rows.is_empty() {
-                        let step = if ui.take_key(Key::Down) {
-                            Some(1isize)
-                        } else if ui.take_key(Key::Up) {
-                            Some(-1isize)
-                        } else {
-                            None
-                        };
-                        if let Some(delta) = step {
-                            let cur_pos = self
-                                .selected_id
-                                .as_deref()
-                                .and_then(|sel| {
-                                    threaded_rows
-                                        .iter()
-                                        .position(|r| self.messages[r.msg_index].id == sel)
                                 })
-                                .unwrap_or(0);
-                            let next_pos = (cur_pos as isize + delta)
-                                .clamp(0, (threaded_rows.len() - 1) as isize)
-                                as usize;
-                            let next_id =
-                                self.messages[threaded_rows[next_pos].msg_index].id.clone();
-                            if self.selected_id.as_deref() != Some(next_id.as_str()) {
-                                self.select_message_by_id(next_id);
-                                ui.request_repaint();
+                                .children_with_response(|ui| {
+                                    let el = ui.text(label).text_size(12.0).text_color(fg);
+                                    if active {
+                                        el.font_semibold();
+                                    } else {
+                                        el.font_medium();
+                                    }
+                                });
+                            if resp.clicked() && !active {
+                                next_pill = Some(pill);
                             }
                         }
-                    }
+                    });
+                }
 
-                    let mut newly_selected: Option<String> = None;
-                    let mut toggled_thread: Option<String> = None;
-                    ui.scroll()
-                        .h_fill()
-                        .w_fill()
-                        .scrollbar(Scrollbar::Hover)
-                        .children(|ui| {
-                            for row in &threaded_rows {
-                                let msg = &self.messages[row.msg_index];
-                                let is_selected = self.selected_id.as_deref() == Some(&msg.id);
-                                let is_reply = row.depth >= 1;
-                                let is_collapsed = row.is_thread_root
-                                    && self.collapsed_threads.contains(&msg.id);
-                                let show_unread_dot =
-                                    !msg.is_read || (is_collapsed && row.has_unread_descendant);
-                                let row_bg = if is_selected {
-                                    t.primary_tint
-                                } else {
-                                    t.surface
-                                };
-                                let accent_bar_color = if is_selected {
-                                    t.primary
-                                } else {
-                                    t.surface
-                                };
-                                let secondary_color = if is_selected {
-                                    t.on_primary_tint
-                                } else {
-                                    t.on_surface_muted
-                                };
+                if is_drafts_view {
+                    let mut draft_list: Vec<Draft> = self.drafts.values().cloned().collect();
+                    draft_list.sort_by(|a, b| b.updated_ts.cmp(&a.updated_ts));
 
-                                let min_row_h = if is_reply { 60.0 } else { 80.0 };
-                                let row_py = if is_reply { 8.0 } else { MD };
-                                let indent_px = (row.depth.min(4) as f32) * 14.0;
-                                let mut chevron_clicked = false;
-                                let mut star_clicked = false;
-
-                                let ((), resp) = ui.key(&msg.id, |ui| {
-                                    ui.container(
-                                        Style::row().w_fill().bg(row_bg).min_h(min_row_h),
-                                    )
-                                    .hover(|s| {
-                                        if is_selected {
-                                            s.bg(t.primary_tint)
-                                        } else {
-                                            s.bg(t.surface_hover)
-                                        }
-                                    })
-                                    .children_with_response(|ui| {
-                                        // 2px active left indicator bar
-                                        ui.container(
-                                            Style::column()
-                                                .w(2.0)
-                                                .h_fill()
-                                                .bg(accent_bar_color),
-                                        );
-
-                                        if indent_px > 0.0 {
-                                            ui.container(
-                                                Style::row()
-                                                    .w(indent_px)
-                                                    .h_fill()
-                                                    .justify_end(),
-                                            )
-                                            .children(|ui| {
+                    if draft_list.is_empty() {
+                        let empty_msg = match self.lang {
+                            Lang::En => "No drafts saved",
+                            Lang::Vi => "Chưa có thư nháp",
+                        };
+                        ui.container(Style::column().fill().items_center().justify_center().p(XL))
+                            .children(|ui| {
+                                ui.text(empty_msg)
+                                    .text_size(BODY_SM)
+                                    .text_color(t.on_surface_muted);
+                            });
+                    } else {
+                        ui.scroll()
+                            .h_fill()
+                            .w_fill()
+                            .scrollbar(Scrollbar::Hover)
+                            .children(|ui| {
+                                ui.container(Style::column().w_fill().gap(8.0).pr(4.0))
+                                    .children(|ui| {
+                                        for draft in &draft_list {
+                                            let to_disp = if draft.to_addrs.trim().is_empty() {
+                                                match self.lang {
+                                                    Lang::En => "(No recipient)".to_string(),
+                                                    Lang::Vi => "(Chưa có người nhận)".to_string(),
+                                                }
+                                            } else {
+                                                format!("To: {}", draft.to_addrs)
+                                            };
+                                            let subj_disp = if draft.subject.trim().is_empty() {
+                                                match self.lang {
+                                                    Lang::En => "(No subject)".to_string(),
+                                                    Lang::Vi => "(Không có tiêu đề)".to_string(),
+                                                }
+                                            } else {
+                                                draft.subject.clone()
+                                            };
+                                            let ((), resp) = ui.key(&draft.id, |ui| {
                                                 ui.container(
                                                     Style::column()
-                                                        .w(1.0)
-                                                        .h_fill()
-                                                        .bg(t.outline),
-                                                );
-                                            });
-                                        }
-
-                                        ui.container(
-                                            Style::column()
-                                                .w_fill()
-                                                .px(LG)
-                                                .py(row_py)
-                                                .gap(XS),
-                                        )
-                                        .children(|ui| {
-                                            // Top row: chevron + unread dot + sender + badges + star + timestamp
-                                            ui.row()
-                                                .w_fill()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(SM)
-                                                .children(|ui| {
+                                                        .w_fill()
+                                                        .bg(t.card_idle_bg)
+                                                        .border(1.0, t.card_idle_border)
+                                                        .rounded(RADIUS_LG)
+                                                        .p(12.0)
+                                                        .gap(6.0),
+                                                )
+                                                .hover(|s| s.bg(t.card_hover_bg))
+                                                .children_with_response(|ui| {
                                                     ui.row()
+                                                        .w_fill()
                                                         .items_center()
-                                                        .gap(6.0)
+                                                        .justify_between()
+                                                        .gap(SM)
                                                         .children(|ui| {
-                                                            if row.is_thread_root
-                                                                && row.child_count > 0
-                                                            {
-                                                                let chev_icon = if is_collapsed {
-                                                                    IconName::ChevronRight
-                                                                } else {
-                                                                    IconName::ChevronDown
-                                                                };
-                                                                if ui
-                                                                    .button("")
-                                                                    .icon(chev_icon)
-                                                                    .icon_only()
-                                                                    .ghost()
-                                                                    .small()
-                                                                    .tooltip("Toggle thread")
-                                                                    .clicked()
-                                                                {
-                                                                    chevron_clicked = true;
-                                                                }
-                                                            }
-                                                            if show_unread_dot {
-                                                                ui.container(
-                                                                    Style::row()
-                                                                        .size(7.0, 7.0)
-                                                                        .rounded(RADIUS_FULL)
-                                                                        .bg(t.primary),
-                                                                );
-                                                            }
-                                                            let sender_text = if is_sent_view {
-                                                                let raw_to = msg.to_addr.trim();
-                                                                let recipient = if raw_to.is_empty() {
-                                                                    match self.lang {
-                                                                        Lang::En => "(No recipient)",
-                                                                        Lang::Vi => "(Không có người nhận)",
-                                                                    }
-                                                                } else {
-                                                                    short_sender(raw_to)
-                                                                };
-                                                                format!("To: {recipient}")
-                                                            } else {
-                                                                short_sender(&msg.from_addr)
-                                                                    .to_string()
-                                                            };
-                                                            let sender_el = ui
-                                                                .text(sender_text)
-                                                                .text_size(TITLE_SM)
+                                                            ui.text(to_disp)
+                                                                .text_size(13.0)
+                                                                .font_semibold()
+                                                                .text_color(t.on_surface)
                                                                 .truncate();
-                                                            if !msg.is_read {
-                                                                sender_el.font_semibold();
-                                                            } else {
-                                                                sender_el.font_medium();
-                                                            }
-                                                            if is_collapsed && row.child_count > 0 {
-                                                                ui.container(
-                                                                    Style::row()
-                                                                        .bg(t.surface_sidebar)
-                                                                        .border(1.0, t.outline)
-                                                                        .rounded(RADIUS_FULL)
-                                                                        .px(5.0)
-                                                                        .py(1.0)
-                                                                        .items_center(),
-                                                                )
-                                                                .children(|ui| {
-                                                                    ui.text(
-                                                                        (row.child_count + 1)
-                                                                            .to_string(),
-                                                                    )
-                                                                    .text_size(11.0)
-                                                                    .font_semibold()
-                                                                    .text_color(secondary_color)
-                                                                    .tabular_nums(true);
-                                                                });
-                                                            }
-                                                            if self.drafts.contains_key(&msg.id) {
-                                                                let draft_label = match self.lang {
-                                                                    Lang::En => "Draft",
-                                                                    Lang::Vi => "Nháp",
-                                                                };
-                                                                ui.container(
-                                                                    Style::row()
-                                                                        .bg(t.primary_tint)
-                                                                        .border(1.0, t.primary)
-                                                                        .rounded(4.0)
-                                                                        .px(5.0)
-                                                                        .py(1.0)
-                                                                        .items_center(),
-                                                                )
-                                                                .children(|ui| {
-                                                                    ui.text(draft_label)
-                                                                        .text_size(11.0)
-                                                                        .font_semibold()
-                                                                        .text_color(t.primary);
-                                                                });
-                                                            }
-                                                        });
-
-                                                    ui.row()
-                                                        .items_center()
-                                                        .gap(XS)
-                                                        .children(|ui| {
-                                                            let star_tip = if msg.is_starred {
-                                                                match self.lang {
-                                                                    Lang::En => "Unstar",
-                                                                    Lang::Vi => "Bỏ sao",
-                                                                }
-                                                            } else {
-                                                                match self.lang {
-                                                                    Lang::En => "Star",
-                                                                    Lang::Vi => "Gắn sao",
-                                                                }
-                                                            };
-                                                            let star_btn = ui
-                                                                .button("")
-                                                                .icon(IconName::Star)
-                                                                .icon_only()
-                                                                .tooltip(star_tip)
-                                                                .small();
-                                                            let star_clicked_now = if msg.is_starred {
-                                                                star_btn.outline().clicked()
-                                                            } else {
-                                                                star_btn.ghost().clicked()
-                                                            };
-                                                            if star_clicked_now {
-                                                                star_clicked = true;
-                                                            }
-
                                                             ui.text(format_short_date(
-                                                                msg.date_ts,
+                                                                draft.updated_ts,
                                                                 self.lang,
                                                             ))
-                                                            .text_size(LABEL_SM)
-                                                            .text_color(secondary_color)
+                                                            .text_size(11.0)
+                                                            .mono()
+                                                            .text_color(t.on_surface_muted)
                                                             .tabular_nums(true);
                                                         });
-                                                });
-
-                                            // Subject + attachment icon
-                                            ui.row()
-                                                .w_fill()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(SM)
-                                                .children(|ui| {
-                                                    let subj_el = ui
-                                                        .text(&msg.subject)
-                                                        .text_size(LABEL_MD)
+                                                    ui.text(subj_disp)
+                                                        .text_size(13.0)
+                                                        .font_medium()
+                                                        .text_color(t.on_surface)
                                                         .truncate();
-                                                    if msg.is_read && !is_selected {
-                                                        subj_el.muted();
-                                                    } else {
-                                                        subj_el.font_medium();
-                                                    }
-                                                    if msg.has_attachments {
-                                                        ui.icon(IconName::Paperclip)
-                                                            .size(13)
-                                                            .text_color(secondary_color);
-                                                    }
-                                                });
-
-                                            if !is_reply {
-                                                ui.text(clean_snippet_text(&msg.snippet))
-                                                    .text_size(BODY_SM)
-                                                    .text_color(secondary_color)
-                                                    .truncate();
+                                                    ui.text(clean_snippet_text(&draft.body))
+                                                        .text_size(12.0)
+                                                        .text_color(t.on_surface_muted)
+                                                        .truncate();
+                                                })
+                                            });
+                                            if resp.clicked() {
+                                                open_draft = Some(draft.clone());
                                             }
+                                        }
+                                    });
+                            });
+                    }
+                } else {
+                    if visible_indices.is_empty() {
+                        let empty_msg = match self.lang {
+                            Lang::En => "No messages found",
+                            Lang::Vi => "Không có thư nào",
+                        };
+                        ui.container(Style::column().fill().items_center().justify_center().p(XL))
+                            .children(|ui| {
+                                ui.text(empty_msg)
+                                    .text_size(BODY_SM)
+                                    .text_color(t.on_surface_muted);
+                            });
+                    } else {
+                        let threaded_rows = build_threaded_rows(
+                            &self.messages,
+                            &visible_indices,
+                            &self.collapsed_threads,
+                        );
 
-                                            // Colored mini label pills
-                                            if !msg.label_ids.is_empty() {
-                                                ui.row()
-                                                    .w_fill()
-                                                    .gap(XS)
-                                                    .flex_wrap()
-                                                    .children(|ui| {
-                                                        for lid in &msg.label_ids {
-                                                            if let Some(lbl) = self
-                                                                .labels
-                                                                .iter()
-                                                                .find(|l| &l.id == lid)
-                                                            {
-                                                                let base =
-                                                                    parse_hex_color(&lbl.color_hex);
-                                                                let (bg_tint, fg_col) =
-                                                                    t.label_tint(base);
-                                                                ui.container(
-                                                                    Style::row()
-                                                                        .bg(bg_tint)
-                                                                        .border(1.0, base.alpha(0.35))
-                                                                        .rounded(RADIUS_SM)
-                                                                        .px(5.0)
-                                                                        .py(1.0)
-                                                                        .items_center(),
-                                                                )
-                                                                .children(|ui| {
-                                                                    ui.text(&lbl.name)
-                                                                        .text_size(10.0)
-                                                                        .font_semibold()
-                                                                        .text_color(fg_col);
-                                                                });
-                                                            }
-                                                        }
-                                                    });
-                                            }
-                                        });
+                        if !self.search_focused && !threaded_rows.is_empty() {
+                            let step = if ui.take_key(Key::Down) {
+                                Some(1isize)
+                            } else if ui.take_key(Key::Up) {
+                                Some(-1isize)
+                            } else {
+                                None
+                            };
+                            if let Some(delta) = step {
+                                let cur_pos = self
+                                    .selected_id
+                                    .as_deref()
+                                    .and_then(|sel| {
+                                        threaded_rows
+                                            .iter()
+                                            .position(|r| self.messages[r.msg_index].id == sel)
                                     })
-                                });
-
-                                if chevron_clicked {
-                                    toggled_thread = Some(msg.id.clone());
-                                } else if star_clicked {
-                                    toggle_star = Some((msg.id.clone(), !msg.is_starred));
-                                } else if (resp.pressed() || resp.clicked()) && !is_selected {
-                                    newly_selected = Some(msg.id.clone());
+                                    .unwrap_or(0);
+                                let next_pos = (cur_pos as isize + delta)
+                                    .clamp(0, (threaded_rows.len() - 1) as isize)
+                                    as usize;
+                                let next_id =
+                                    self.messages[threaded_rows[next_pos].msg_index].id.clone();
+                                if self.selected_id.as_deref() != Some(next_id.as_str()) {
+                                    self.select_message_by_id(next_id);
+                                    ui.request_repaint();
                                 }
-
-                                ui.separator();
                             }
-                        });
-
-                    if let Some(root_id) = toggled_thread {
-                        if !self.collapsed_threads.remove(&root_id) {
-                            self.collapsed_threads.insert(root_id);
                         }
-                        ui.request_repaint();
-                    } else if let Some(msg_id) = newly_selected {
-                        self.select_message_by_id(msg_id);
-                        ui.request_repaint();
+
+                        let mut newly_selected: Option<String> = None;
+                        let mut toggled_thread: Option<String> = None;
+                        ui.scroll()
+                            .h_fill()
+                            .w_fill()
+                            .scrollbar(Scrollbar::Hover)
+                            .children(|ui| {
+                                ui.container(Style::column().w_fill().gap(8.0).pr(4.0))
+                                    .children(|ui| {
+                                        for row in &threaded_rows {
+                                            let msg = &self.messages[row.msg_index];
+                                            let is_selected =
+                                                self.selected_id.as_deref() == Some(&msg.id);
+                                            let is_reply = row.depth >= 1;
+                                            let is_collapsed = row.is_thread_root
+                                                && self.collapsed_threads.contains(&msg.id);
+                                            let show_unread_dot = !msg.is_read
+                                                || (is_collapsed && row.has_unread_descendant);
+                                            let card_bg = if is_selected {
+                                                t.card_selected_bg
+                                            } else {
+                                                t.card_idle_bg
+                                            };
+                                            let card_border = if is_selected {
+                                                t.card_selected_border
+                                            } else {
+                                                t.card_idle_border
+                                            };
+
+                                            let indent_px = (row.depth.min(3) as f32) * 12.0;
+                                            let mut chevron_clicked = false;
+                                            let mut star_clicked = false;
+
+                                            let resp = ui.key(&msg.id, |ui| {
+                                                ui.container(Style::row().w_fill()).children(|ui| {
+                                                    if indent_px > 0.0 {
+                                                        ui.container(Style::column().w(indent_px));
+                                                    }
+                                                    let ((), inner_resp) = ui
+                                                        .container(
+                                                            Style::column()
+                                                                .w_fill()
+                                                                .bg(card_bg)
+                                                                .border(1.0, card_border)
+                                                                .rounded(RADIUS_LG)
+                                                                .p(12.0)
+                                                                .gap(6.0),
+                                                        )
+                                                        .hover(|s| {
+                                                            if is_selected {
+                                                                s.bg(t.card_selected_bg)
+                                                            } else {
+                                                                s.bg(t.card_hover_bg)
+                                                            }
+                                                        })
+                                                        .children_with_response(|ui| {
+                                                            // Row 1: Unread dot + sender + thread count + star + mono time
+                                                            ui.row()
+                                                                .w_fill()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(SM)
+                                                                .children(|ui| {
+                                                                    ui.row()
+                                                                        .items_center()
+                                                                        .gap(6.0)
+                                                                        .children(|ui| {
+                                                                            if row.is_thread_root
+                                                                                && row.child_count > 0
+                                                                            {
+                                                                                let chev_icon = if is_collapsed {
+                                                                                    IconName::ChevronRight
+                                                                                } else {
+                                                                                    IconName::ChevronDown
+                                                                                };
+                                                                                if ui
+                                                                                    .button("")
+                                                                                    .icon(chev_icon)
+                                                                                    .icon_only()
+                                                                                    .ghost()
+                                                                                    .small()
+                                                                                    .tooltip("Toggle thread")
+                                                                                    .clicked()
+                                                                                {
+                                                                                    chevron_clicked = true;
+                                                                                }
+                                                                            }
+                                                                            if show_unread_dot {
+                                                                                ui.container(
+                                                                                    Style::row()
+                                                                                        .size(8.0, 8.0)
+                                                                                        .rounded(RADIUS_FULL)
+                                                                                        .bg(t.primary),
+                                                                                );
+                                                                            }
+                                                                            let sender_text = if is_sent_view {
+                                                                                let raw_to = msg.to_addr.trim();
+                                                                                let recipient = if raw_to.is_empty() {
+                                                                                    match self.lang {
+                                                                                        Lang::En => "(No recipient)",
+                                                                                        Lang::Vi => "(Không có người nhận)",
+                                                                                    }
+                                                                                } else {
+                                                                                    short_sender(raw_to)
+                                                                                };
+                                                                                format!("To: {recipient}")
+                                                                            } else {
+                                                                                short_sender(&msg.from_addr)
+                                                                                    .to_string()
+                                                                            };
+                                                                            let sender_el = ui
+                                                                                .text(sender_text)
+                                                                                .text_size(13.0)
+                                                                                .text_color(t.on_surface)
+                                                                                .truncate();
+                                                                            if !msg.is_read || is_selected {
+                                                                                sender_el.font_semibold();
+                                                                            } else {
+                                                                                sender_el.font_medium();
+                                                                            }
+                                                                            if row.is_thread_root
+                                                                                && row.child_count > 0
+                                                                            {
+                                                                                ui.container(
+                                                                                    Style::row()
+                                                                                        .bg(t.glass_pill)
+                                                                                        .border(1.0, t.glass_border_subtle)
+                                                                                        .rounded(6.0)
+                                                                                        .px(5.0)
+                                                                                        .py(1.0)
+                                                                                        .items_center(),
+                                                                                )
+                                                                                .children(|ui| {
+                                                                                    ui.text(
+                                                                                        (row.child_count + 1)
+                                                                                            .to_string(),
+                                                                                    )
+                                                                                    .text_size(10.5)
+                                                                                    .mono()
+                                                                                    .font_semibold()
+                                                                                    .text_color(t.on_surface_muted)
+                                                                                    .tabular_nums(true);
+                                                                                });
+                                                                            }
+                                                                            if self.drafts.contains_key(&msg.id) {
+                                                                                let draft_label = match self.lang {
+                                                                                    Lang::En => "Draft",
+                                                                                    Lang::Vi => "Nháp",
+                                                                                };
+                                                                                ui.container(
+                                                                                    Style::row()
+                                                                                        .bg(t.primary_tint)
+                                                                                        .border(1.0, t.primary)
+                                                                                        .rounded(6.0)
+                                                                                        .px(5.0)
+                                                                                        .py(1.0)
+                                                                                        .items_center(),
+                                                                                )
+                                                                                .children(|ui| {
+                                                                                    ui.text(draft_label)
+                                                                                        .text_size(10.5)
+                                                                                        .font_semibold()
+                                                                                        .text_color(t.primary);
+                                                                                });
+                                                                            }
+                                                                        });
+
+                                                                    ui.row()
+                                                                        .items_center()
+                                                                        .gap(XS)
+                                                                        .children(|ui| {
+                                                                            let star_tip = if msg.is_starred {
+                                                                                match self.lang {
+                                                                                    Lang::En => "Unstar",
+                                                                                    Lang::Vi => "Bỏ sao",
+                                                                                }
+                                                                            } else {
+                                                                                match self.lang {
+                                                                                    Lang::En => "Star",
+                                                                                    Lang::Vi => "Gắn sao",
+                                                                                }
+                                                                            };
+                                                                            let star_btn = ui
+                                                                                .button("")
+                                                                                .icon(IconName::Star)
+                                                                                .icon_only()
+                                                                                .tooltip(star_tip)
+                                                                                .small();
+                                                                            let star_clicked_now = if msg.is_starred {
+                                                                                star_btn.outline().clicked()
+                                                                            } else {
+                                                                                star_btn.ghost().clicked()
+                                                                            };
+                                                                            if star_clicked_now {
+                                                                                star_clicked = true;
+                                                                            }
+
+                                                                            ui.text(format_short_date(
+                                                                                msg.date_ts,
+                                                                                self.lang,
+                                                                            ))
+                                                                            .text_size(11.0)
+                                                                            .mono()
+                                                                            .text_color(t.on_surface_muted)
+                                                                            .tabular_nums(true);
+                                                                        });
+                                                                });
+
+                                                            // Row 2: Subject (single-line truncated)
+                                                            let subj_el = ui
+                                                                .text(&msg.subject)
+                                                                .text_size(13.0)
+                                                                .truncate();
+                                                            if !msg.is_read || is_selected {
+                                                                subj_el
+                                                                    .font_semibold()
+                                                                    .text_color(t.on_surface);
+                                                            } else {
+                                                                subj_el
+                                                                    .font_medium()
+                                                                    .text_color(t.on_surface_muted);
+                                                            }
+
+                                                            // Row 3: Preview snippet
+                                                            if !is_reply {
+                                                                ui.text(clean_snippet_text(&msg.snippet))
+                                                                    .text_size(12.0)
+                                                                    .text_color(t.on_surface_muted)
+                                                                    .truncate();
+                                                            }
+
+                                                            // Row 4: Labels + Attachment count pill
+                                                            if !msg.label_ids.is_empty()
+                                                                || msg.has_attachments
+                                                            {
+                                                                ui.row()
+                                                                    .w_fill()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap(XS)
+                                                                    .children(|ui| {
+                                                                        ui.row()
+                                                                            .gap(XS)
+                                                                            .flex_wrap()
+                                                                            .children(|ui| {
+                                                                                for lid in &msg.label_ids {
+                                                                                    if let Some(lbl) = self
+                                                                                        .labels
+                                                                                        .iter()
+                                                                                        .find(|l| &l.id == lid)
+                                                                                    {
+                                                                                        let base =
+                                                                                            parse_hex_color(&lbl.color_hex);
+                                                                                        let (bg_tint, fg_col, border_col) =
+                                                                                            t.label_pill_colors(base);
+                                                                                        ui.container(
+                                                                                            Style::row()
+                                                                                                .bg(bg_tint)
+                                                                                                .border(1.0, border_col)
+                                                                                                .rounded(RADIUS_FULL)
+                                                                                                .px(8.0)
+                                                                                                .py(2.0)
+                                                                                                .items_center(),
+                                                                                        )
+                                                                                        .children(|ui| {
+                                                                                            ui.text(&lbl.name)
+                                                                                                .text_size(11.0)
+                                                                                                .font_semibold()
+                                                                                                .text_color(fg_col);
+                                                                                        });
+                                                                                    }
+                                                                                }
+                                                                            });
+
+                                                                        if msg.has_attachments {
+                                                                            ui.container(
+                                                                                Style::row()
+                                                                                    .bg(t.glass_pill)
+                                                                                    .border(1.0, t.glass_border_subtle)
+                                                                                    .rounded(6.0)
+                                                                                    .px(6.0)
+                                                                                    .py(2.0)
+                                                                                    .gap(3.0)
+                                                                                    .items_center(),
+                                                                            )
+                                                                            .children(|ui| {
+                                                                                ui.icon(IconName::Paperclip)
+                                                                                    .size(11)
+                                                                                    .text_color(t.on_surface_muted);
+                                                                                ui.text("1")
+                                                                                    .text_size(11.0)
+                                                                                    .mono()
+                                                                                    .text_color(t.on_surface_muted);
+                                                                            });
+                                                                        }
+                                                                    });
+                                                            }
+                                                        });
+                                                    inner_resp
+                                                })
+                                            });
+
+                                            if chevron_clicked {
+                                                toggled_thread = Some(msg.id.clone());
+                                            } else if star_clicked {
+                                                toggle_star =
+                                                    Some((msg.id.clone(), !msg.is_starred));
+                                            } else if (resp.pressed() || resp.clicked())
+                                                && !is_selected
+                                            {
+                                                newly_selected = Some(msg.id.clone());
+                                            }
+                                        }
+                                    });
+                            });
+
+                        if let Some(root_id) = toggled_thread {
+                            if !self.collapsed_threads.remove(&root_id) {
+                                self.collapsed_threads.insert(root_id);
+                            }
+                            ui.request_repaint();
+                        } else if let Some(msg_id) = newly_selected {
+                            self.select_message_by_id(msg_id);
+                            ui.request_repaint();
+                        }
                     }
                 }
-            }
+            });
         });
 
         if let Some(pill) = next_pill {
@@ -2258,8 +2540,7 @@ impl SnapMailApp {
 
     fn render_reading_pane(&mut self, ui: &mut Ui<'_>, pane_w: f32, pane_h: f32) {
         let t = self.theme;
-        let content_w = (pane_w - 64.0).max(160.0);
-        let mut set_read_cmd: Option<(String, bool)> = None;
+        let content_w = (pane_w - 66.0).max(160.0);
         let mut set_star_cmd: Option<(String, bool)> = None;
         let mut move_folder_cmd: Option<(String, String)> = None;
         let mut set_labels_cmd: Option<(String, Vec<String>)> = None;
@@ -2268,667 +2549,833 @@ impl SnapMailApp {
         let mut open_att_cmd: Option<(String, usize)> = None;
         let mut save_att_req: Option<(String, usize, String)> = None;
 
-        ui.container(Style::column().w(pane_w).h(pane_h).bg(t.surface).overflow_hidden()).children(|ui| {
-        let Some(view) = self.selected_view.clone() else {
-                let is_drafts_view =
-                    matches!(&self.active_nav, NavTarget::Folder(f) if f == FOLDER_DRAFTS);
-                let empty_msg = if is_drafts_view {
-                    if self.drafts.is_empty() {
-                        match self.lang {
-                            Lang::En => "No drafts",
-                            Lang::Vi => "Chưa có thư nháp",
-                        }
-                    } else {
-                        match self.lang {
-                            Lang::En => "Select a draft to edit",
-                            Lang::Vi => "Chọn một thư nháp để chỉnh sửa",
-                        }
-                    }
-                } else {
-                    match self.lang {
-                        Lang::En => "Select a message to read",
-                        Lang::Vi => "Chọn một email để đọc",
-                    }
-                };
-                ui.container(Style::column().fill().items_center().justify_center().p(XL))
-                    .children(|ui| {
-                        ui.icon(IconName::Mail)
-                            .size(32)
-                            .text_color(t.on_surface_muted);
-                        ui.text(empty_msg).text_size(BODY_MD).muted();
-                    });
-                return;
-            };
-            let detail = &view.detail;
-            let msg_id = detail.header.id.clone();
-
-            // Top toolbar (48px height, aligned with Search bar)
+        ui.container(
+            Style::column()
+                .w(pane_w)
+                .h(pane_h)
+                .bg(t.glass_reading)
+                .border(1.0, t.glass_border)
+                .rounded(RADIUS_XL)
+                .p(1.0)
+                .overflow_hidden(),
+        )
+        .children(|ui| {
             ui.container(
-                Style::row()
-                    .w_fill()
-                    .h(48.0)
-                    .px(XL)
-                    .items_center()
-                    .justify_between()
-                    .gap(SM),
+                Style::column()
+                    .fill()
+                    .bg(t.glass_reading)
+                    .rounded(RADIUS_XL - 1.0)
+                    .overflow_hidden(),
             )
             .children(|ui| {
-                ui.row().items_center().gap(SM).children(|ui| {
+                let Some(view) = self.selected_view.clone() else {
+                    let is_drafts_view =
+                        matches!(&self.active_nav, NavTarget::Folder(f) if f == FOLDER_DRAFTS);
+                    let empty_msg = if is_drafts_view {
+                        if self.drafts.is_empty() {
+                            match self.lang {
+                                Lang::En => "No drafts",
+                                Lang::Vi => "Chưa có thư nháp",
+                            }
+                        } else {
+                            match self.lang {
+                                Lang::En => "Select a draft to edit",
+                                Lang::Vi => "Chọn một thư nháp để chỉnh sửa",
+                            }
+                        }
+                    } else {
+                        match self.lang {
+                            Lang::En => "Select a message to read",
+                            Lang::Vi => "Chọn một email để đọc",
+                        }
+                    };
+                    ui.container(Style::column().fill().items_center().justify_center().p(XL).gap(SM))
+                        .children(|ui| {
+                            ui.icon(IconName::Mail)
+                                .size(32)
+                                .text_color(t.on_surface_muted);
+                            ui.text(empty_msg)
+                                .text_size(BODY_MD)
+                                .text_color(t.on_surface_muted);
+                        });
+                    return;
+                };
+                let detail = &view.detail;
+                let msg_id = detail.header.id.clone();
+
+                // Floating Frosted Action Toolbar
+                ui.container(Style::row().w_fill().px(LG).pt(MD)).children(|ui| {
                     ui.container(
                         Style::row()
-                            .bg(t.surface_sidebar)
-                            .border(1.0, t.outline)
-                            .rounded(RADIUS_SM)
-                            .px(SM)
-                            .py(XS),
+                            .w_fill()
+                            .rounded(RADIUS_LG)
+                            .p(6.0)
+                            .bg(t.toolbar_bg)
+                            .border(1.0, t.glass_border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .gap(SM),
                     )
                     .children(|ui| {
-                        ui.text(self.folder_display_name(&detail.header.folder))
-                            .text_size(LABEL_SM)
-                            .font_medium()
-                            .muted();
-                    });
+                        // Left group: Reply, Reply All, Forward
+                        ui.row().items_center().gap(4.0).children(|ui| {
+                            let active_mode = self
+                                .composer
+                                .as_ref()
+                                .filter(|c| c.reply_to_message_id == msg_id)
+                                .map(|c| c.mode);
 
-                    let (read_label, read_color) = match (detail.header.is_read, self.lang) {
-                        (false, Lang::En) => ("Unread", t.primary),
-                        (false, Lang::Vi) => ("Chưa đọc", t.primary),
-                        (true, Lang::En) => ("Read", t.on_surface_muted),
-                        (true, Lang::Vi) => ("Đã đọc", t.on_surface_muted),
-                    };
-                    ui.text(read_label)
-                        .text_size(LABEL_SM)
-                        .font_medium()
-                        .text_color(read_color);
-                });
+                            let reply_label = match self.lang {
+                                Lang::En => "Reply",
+                                Lang::Vi => "Trả lời",
+                            };
+                            let reply_all_label = match self.lang {
+                                Lang::En => "Reply All",
+                                Lang::Vi => "Trả lời tất cả",
+                            };
+                            let fwd_label = match self.lang {
+                                Lang::En => "Forward",
+                                Lang::Vi => "Chuyển tiếp",
+                            };
 
-                ui.row().items_center().gap(XS).children(|ui| {
-                    let active_mode = self
-                        .composer
-                        .as_ref()
-                        .filter(|c| c.reply_to_message_id == msg_id)
-                        .map(|c| c.mode);
-
-                    let reply_label = match self.lang {
-                        Lang::En => "Reply",
-                        Lang::Vi => "Trả lời",
-                    };
-                    let reply_all_label = match self.lang {
-                        Lang::En => "Reply All",
-                        Lang::Vi => "Trả lời tất cả",
-                    };
-                    let fwd_label = match self.lang {
-                        Lang::En => "Forward",
-                        Lang::Vi => "Chuyển tiếp",
-                    };
-
-                    if toolbar_action_btn(
-                        ui,
-                        t,
-                        IconName::Undo,
-                        reply_label,
-                        Some("R"),
-                        active_mode == Some(ComposerMode::Reply),
-                    ) {
-                        self.open_composer(ComposerMode::Reply);
-                    }
-                    if toolbar_action_btn(
-                        ui,
-                        t,
-                        IconName::Undo,
-                        reply_all_label,
-                        None,
-                        active_mode == Some(ComposerMode::ReplyAll),
-                    ) {
-                        self.open_composer(ComposerMode::ReplyAll);
-                    }
-                    if toolbar_action_btn(
-                        ui,
-                        t,
-                        IconName::Redo,
-                        fwd_label,
-                        None,
-                        active_mode == Some(ComposerMode::Forward),
-                    ) {
-                        self.open_composer(ComposerMode::Forward);
-                    }
-
-                    ui.container(Style::column().w(1.0).h(16.0).bg(t.outline));
-
-                    // Mark Read / Unread
-                    let read_tip = if detail.header.is_read {
-                        match self.lang {
-                            Lang::En => "Mark as unread",
-                            Lang::Vi => "Đánh dấu chưa đọc",
-                        }
-                    } else {
-                        match self.lang {
-                            Lang::En => "Mark as read",
-                            Lang::Vi => "Đánh dấu đã đọc",
-                        }
-                    };
-                    let read_icon = if detail.header.is_read {
-                        IconName::EyeOff
-                    } else {
-                        IconName::Eye
-                    };
-                    if ui
-                        .button("")
-                        .icon(read_icon)
-                        .icon_only()
-                        .tooltip(read_tip)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        set_read_cmd = Some((msg_id.clone(), !detail.header.is_read));
-                    }
-
-                    // Star / Unstar
-                    let star_tip = if detail.header.is_starred {
-                        match self.lang {
-                            Lang::En => "Unstar",
-                            Lang::Vi => "Bỏ gắn sao",
-                        }
-                    } else {
-                        match self.lang {
-                            Lang::En => "Star message",
-                            Lang::Vi => "Gắn sao",
-                        }
-                    };
-                    let star_btn = ui
-                        .button("")
-                        .icon(IconName::Star)
-                        .icon_only()
-                        .tooltip(star_tip)
-                        .small();
-                    if if detail.header.is_starred {
-                        star_btn.outline().clicked()
-                    } else {
-                        star_btn.ghost().clicked()
-                    } {
-                        set_star_cmd = Some((msg_id.clone(), !detail.header.is_starred));
-                    }
-
-                    // Labels popover
-                    let labels_tip = match self.lang {
-                        Lang::En => "Labels",
-                        Lang::Vi => "Nhãn",
-                    };
-                    let labels_resp = ui
-                        .button("")
-                        .icon(IconName::Tag)
-                        .icon_only()
-                        .tooltip(labels_tip)
-                        .ghost()
-                        .small()
-                        .response();
-                    let current_labels = detail.header.label_ids.clone();
-                    let all_labels = self.labels.clone();
-                    ui.popover(&labels_resp)
-                        .side(Side::Bottom)
-                        .align(Align::End)
-                        .w(210.0)
-                        .children(|ui| {
-                            if all_labels.is_empty() {
-                                let no_lbl = match self.lang {
-                                    Lang::En => "No labels yet",
-                                    Lang::Vi => "Chưa có nhãn",
-                                };
-                                ui.text(no_lbl).text_size(LABEL_SM).muted();
-                            } else {
-                                ui.column().w_fill().gap(XS).children(|ui| {
-                                    for lbl in &all_labels {
-                                        let has_lbl = current_labels.contains(&lbl.id);
-                                        let dot = parse_hex_color(&lbl.color_hex);
-                                        let ((), row_resp) = ui
-                                            .container(
-                                                Style::row()
-                                                    .w_fill()
-                                                    .rounded(RADIUS_SM)
-                                                    .px(SM)
-                                                    .py(5.0)
-                                                    .items_center()
-                                                    .justify_between(),
-                                            )
-                                            .hover(|s| s.bg(t.surface_hover))
-                                            .children_with_response(|ui| {
-                                                ui.row().items_center().gap(SM).children(|ui| {
-                                                    ui.container(
-                                                        Style::row()
-                                                            .size(8.0, 8.0)
-                                                            .rounded(RADIUS_FULL)
-                                                            .bg(dot),
-                                                    );
-                                                    ui.text(&lbl.name).text_size(LABEL_SM);
-                                                });
-                                                if has_lbl {
-                                                    ui.icon(IconName::Check)
-                                                        .size(13)
-                                                        .text_color(t.primary);
-                                                }
-                                            });
-                                        if row_resp.clicked() {
-                                            let mut next = current_labels.clone();
-                                            if has_lbl {
-                                                next.retain(|id| id != &lbl.id);
+                            // Reply is elevated pill by default
+                            let reply_active = active_mode == Some(ComposerMode::Reply);
+                            let ((), reply_resp) = ui
+                                .container(
+                                    Style::row()
+                                        .bg(t.toolbar_btn_elevated)
+                                        .border(
+                                            1.0,
+                                            if reply_active {
+                                                t.primary
                                             } else {
-                                                next.push(lbl.id.clone());
-                                            }
-                                            set_labels_cmd = Some((msg_id.clone(), next));
-                                        }
-                                    }
+                                                t.glass_border_subtle
+                                            },
+                                        )
+                                        .rounded(8.0)
+                                        .px(10.0)
+                                        .py(5.0)
+                                        .gap(5.0)
+                                        .items_center(),
+                                )
+                                .hover(|s| s.bg(t.nav_hover_bg))
+                                .children_with_response(|ui| {
+                                    ui.icon(IconName::Undo)
+                                        .size(13)
+                                        .text_color(if reply_active {
+                                            t.primary
+                                        } else {
+                                            t.on_surface
+                                        });
+                                    ui.text(reply_label)
+                                        .text_size(12.0)
+                                        .font_semibold()
+                                        .text_color(if reply_active {
+                                            t.primary
+                                        } else {
+                                            t.on_surface
+                                        });
                                 });
+                            if reply_resp.clicked() {
+                                self.open_composer(ComposerMode::Reply);
+                            }
+
+                            if toolbar_action_btn(
+                                ui,
+                                t,
+                                IconName::Undo,
+                                reply_all_label,
+                                None,
+                                active_mode == Some(ComposerMode::ReplyAll),
+                            ) {
+                                self.open_composer(ComposerMode::ReplyAll);
+                            }
+                            if toolbar_action_btn(
+                                ui,
+                                t,
+                                IconName::Redo,
+                                fwd_label,
+                                None,
+                                active_mode == Some(ComposerMode::Forward),
+                            ) {
+                                self.open_composer(ComposerMode::Forward);
                             }
                         });
 
-                    // Move to Folder popover
-                    let move_tip = match self.lang {
-                        Lang::En => "Move to folder",
-                        Lang::Vi => "Chuyển vào thư mục",
-                    };
-                    let move_resp = ui
-                        .button("")
-                        .icon(IconName::Folder)
-                        .icon_only()
-                        .tooltip(move_tip)
-                        .ghost()
-                        .small()
-                        .response();
-                    let move_targets: Vec<(String, String)> = {
-                        let mut list = vec![
-                            (
-                                FOLDER_INBOX.to_string(),
-                                self.system_folder_label(FOLDER_INBOX).to_string(),
-                            ),
-                            (
-                                FOLDER_ARCHIVE.to_string(),
-                                self.system_folder_label(FOLDER_ARCHIVE).to_string(),
-                            ),
-                            (
-                                FOLDER_TRASH.to_string(),
-                                self.system_folder_label(FOLDER_TRASH).to_string(),
-                            ),
-                        ];
-                        for f in &self.folders {
-                            if !f.is_system {
-                                list.push((f.slug.clone(), f.name.clone()));
+                        // Right group: Star, Labels, Move, Create Rule | Archive, Trash, Open HTML
+                        ui.row().items_center().gap(4.0).children(|ui| {
+                            // Star / Unstar
+                            let star_label = match self.lang {
+                                Lang::En => "Star",
+                                Lang::Vi => "Gắn sao",
+                            };
+                            let ((), star_resp) = ui
+                                .container(
+                                    Style::row()
+                                        .rounded(8.0)
+                                        .px(8.0)
+                                        .py(5.0)
+                                        .gap(4.0)
+                                        .items_center()
+                                        .bg(if detail.header.is_starred {
+                                            t.toolbar_btn_elevated
+                                        } else {
+                                            t.toolbar_bg
+                                        }),
+                                )
+                                .hover(|s| s.bg(t.nav_hover_bg))
+                                .children_with_response(|ui| {
+                                    ui.text(star_label)
+                                        .text_size(12.0)
+                                        .font_medium()
+                                        .text_color(if detail.header.is_starred {
+                                            t.primary
+                                        } else {
+                                            t.on_surface_muted
+                                        });
+                                });
+                            if star_resp.clicked() {
+                                set_star_cmd = Some((msg_id.clone(), !detail.header.is_starred));
                             }
-                        }
-                        list
-                    };
-                    let current_folder = detail.header.folder.clone();
-                    let mut close_move_pop = false;
-                    ui.popover(&move_resp)
-                        .side(Side::Bottom)
-                        .align(Align::End)
-                        .w(210.0)
-                        .children(|ui| {
-                            ui.column().w_fill().gap(XS).children(|ui| {
-                                for (slug, name) in &move_targets {
-                                    let is_cur = &current_folder == slug;
-                                    let ((), row_resp) = ui
-                                        .container(
-                                            Style::row()
-                                                .w_fill()
-                                                .rounded(RADIUS_SM)
-                                                .px(SM)
-                                                .py(5.0)
-                                                .items_center()
-                                                .justify_between(),
-                                        )
-                                        .hover(|s| s.bg(t.surface_hover))
-                                        .children_with_response(|ui| {
-                                            ui.row().items_center().gap(SM).children(|ui| {
-                                                ui.icon(IconName::Folder)
-                                                    .size(13)
-                                                    .text_color(t.on_surface_muted);
-                                                ui.text(name).text_size(LABEL_SM);
-                                            });
-                                            if is_cur {
-                                                ui.icon(IconName::Check)
-                                                    .size(13)
-                                                    .text_color(t.primary);
+
+                            // Labels popover
+                            let labels_label = match self.lang {
+                                Lang::En => "Labels",
+                                Lang::Vi => "Nhãn",
+                            };
+                            let ((), labels_resp) = ui
+                                .container(
+                                    Style::row()
+                                        .rounded(8.0)
+                                        .px(8.0)
+                                        .py(5.0)
+                                        .items_center()
+                                        .bg(t.toolbar_bg),
+                                )
+                                .hover(|s| s.bg(t.nav_hover_bg))
+                                .children_with_response(|ui| {
+                                    ui.text(labels_label)
+                                        .text_size(12.0)
+                                        .font_medium()
+                                        .text_color(t.on_surface_muted);
+                                });
+                            let current_labels = detail.header.label_ids.clone();
+                            let all_labels = self.labels.clone();
+                            ui.popover(&labels_resp)
+                                .side(Side::Bottom)
+                                .align(Align::End)
+                                .w(210.0)
+                                .children(|ui| {
+                                    if all_labels.is_empty() {
+                                        let no_lbl = match self.lang {
+                                            Lang::En => "No labels yet",
+                                            Lang::Vi => "Chưa có nhãn",
+                                        };
+                                        ui.text(no_lbl).text_size(LABEL_SM).muted();
+                                    } else {
+                                        ui.column().w_fill().gap(XS).children(|ui| {
+                                            for lbl in &all_labels {
+                                                let has_lbl = current_labels.contains(&lbl.id);
+                                                let dot = parse_hex_color(&lbl.color_hex);
+                                                let ((), row_resp) = ui
+                                                    .container(
+                                                        Style::row()
+                                                            .w_fill()
+                                                            .rounded(RADIUS_SM)
+                                                            .px(SM)
+                                                            .py(5.0)
+                                                            .items_center()
+                                                            .justify_between(),
+                                                    )
+                                                    .hover(|s| s.bg(t.surface_hover))
+                                                    .children_with_response(|ui| {
+                                                        ui.row().items_center().gap(SM).children(|ui| {
+                                                            ui.container(
+                                                                Style::row()
+                                                                    .size(8.0, 8.0)
+                                                                    .rounded(RADIUS_FULL)
+                                                                    .bg(dot),
+                                                            );
+                                                            ui.text(&lbl.name).text_size(LABEL_SM);
+                                                        });
+                                                        if has_lbl {
+                                                            ui.icon(IconName::Check)
+                                                                .size(13)
+                                                                .text_color(t.primary);
+                                                        }
+                                                    });
+                                                if row_resp.clicked() {
+                                                    let mut next = current_labels.clone();
+                                                    if has_lbl {
+                                                        next.retain(|id| id != &lbl.id);
+                                                    } else {
+                                                        next.push(lbl.id.clone());
+                                                    }
+                                                    set_labels_cmd = Some((msg_id.clone(), next));
+                                                }
                                             }
                                         });
-                                    if row_resp.clicked() && !is_cur {
-                                        move_folder_cmd = Some((msg_id.clone(), slug.clone()));
-                                        close_move_pop = true;
                                     }
-                                }
-                            });
-                        });
-                    if close_move_pop {
-                        ui.close_popover();
-                    }
-
-                    // Create Filter Rule
-                    let rule_tip = match self.lang {
-                        Lang::En => "Create filter rule from sender",
-                        Lang::Vi => "Tạo quy tắc lọc từ người gửi",
-                    };
-                    if ui
-                        .button("")
-                        .icon(IconName::Filter)
-                        .icon_only()
-                        .tooltip(rule_tip)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        create_rule_sender = Some(simplify_sender_addr(&detail.header.from_addr));
-                    }
-
-                    // Archive
-                    let archive_tip = match self.lang {
-                        Lang::En => "Archive",
-                        Lang::Vi => "Lưu trữ",
-                    };
-                    if ui
-                        .button("")
-                        .icon(IconName::Archive)
-                        .icon_only()
-                        .tooltip(archive_tip)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        move_folder_cmd = Some((msg_id.clone(), FOLDER_ARCHIVE.to_string()));
-                    }
-
-                    // Trash / Delete Permanently
-                    let in_trash = detail.header.folder == FOLDER_TRASH;
-                    let trash_tip = if in_trash {
-                        match self.lang {
-                            Lang::En => "Delete permanently",
-                            Lang::Vi => "Xóa vĩnh viễn",
-                        }
-                    } else {
-                        match self.lang {
-                            Lang::En => "Move to Trash",
-                            Lang::Vi => "Chuyển vào thùng rác",
-                        }
-                    };
-                    if ui
-                        .button("")
-                        .icon(IconName::Trash)
-                        .icon_only()
-                        .tooltip(trash_tip)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        if in_trash {
-                            delete_perm_cmd = Some(msg_id.clone());
-                        } else {
-                            move_folder_cmd = Some((msg_id.clone(), FOLDER_TRASH.to_string()));
-                        }
-                    }
-
-                    if detail.html_body.is_some() {
-                        ui.container(Style::column().w(1.0).h(16.0).bg(t.outline));
-                        let open_label = match self.lang {
-                            Lang::En => "Open HTML in Browser",
-                            Lang::Vi => "Mở HTML trong trình duyệt",
-                        };
-                        if ui
-                            .button(open_label)
-                            .icon(IconName::ExternalLink)
-                            .outline()
-                            .small()
-                            .clicked()
-                        {
-                            self.send_cmd(AppCommand::OpenHtmlInBrowser(msg_id.clone()));
-                        }
-                    }
-                });
-            });
-
-            if ui.shortcut_pressed(Shortcut::new('r')) {
-                self.open_composer(ComposerMode::Reply);
-            } else if ui.shortcut_pressed(Shortcut::new('a')) {
-                self.open_composer(ComposerMode::ReplyAll);
-            } else if ui.shortcut_pressed(Shortcut::new('f')) {
-                self.open_composer(ComposerMode::Forward);
-            }
-
-            ui.separator();
-
-            // Scrollable message header + attachments strip + body
-            let composer_h = if let Some(ref c) = self.composer {
-                222.0
-                    + if c.show_cc { 34.0 } else { 0.0 }
-                    + if c.show_bcc { 34.0 } else { 0.0 }
-                    + if !c.attachments.is_empty() { 40.0 } else { 0.0 }
-                    + if c.show_quoted { 74.0 } else { 0.0 }
-            } else {
-                0.0
-            };
-            let scroll_h = (pane_h - 49.0 - composer_h).max(100.0);
-            ui.scroll()
-                .h(scroll_h)
-                .w_fill()
-                .scrollbar(Scrollbar::Hover)
-                .children(|ui| {
-                    ui.container(
-                        Style::column()
-                            .w_fill()
-                            .px(32.0)
-                            .py(24.0)
-                            .gap(LG),
-                    )
-                    .children(|ui| {
-                        // Email header block
-                        ui.container(Style::column().w_fill().gap(MD)).children(|ui| {
-                            ui.text(&detail.header.subject)
-                                .text_size(HEADLINE_LG)
-                                .font_semibold()
-                                .selectable();
-
-                            let (sender_name, sender_email) = split_sender(&detail.header.from_addr);
-                            ui.row()
-                                .w_fill()
-                                .items_center()
-                                .justify_between()
-                                .gap(MD)
-                                .children(|ui| {
-                                    ui.row().items_center().gap(SM).children(|ui| {
-                                        ui.text(sender_name)
-                                            .text_size(BODY_SM)
-                                            .font_semibold()
-                                            .selectable();
-                                        if let Some(email) = sender_email {
-                                            ui.text(format!("<{email}>"))
-                                                .text_size(MONO_SM)
-                                                .mono()
-                                                .muted()
-                                                .selectable();
-                                        }
-                                    });
-
-                                    ui.text(format_full_date(detail.header.date_ts, self.lang))
-                                        .text_size(LABEL_SM)
-                                        .muted()
-                                        .tabular_nums(true);
                                 });
 
-                            if !detail.header.to_addr.trim().is_empty() {
-                                let to_prefix = match self.lang {
-                                    Lang::En => "To:",
-                                    Lang::Vi => "Đến:",
-                                };
-                                ui.text(format!("{to_prefix} {}", detail.header.to_addr.trim()))
-                                    .text_size(LABEL_SM)
-                                    .muted()
-                                    .selectable();
+                            // Move to Folder popover
+                            let move_label = match self.lang {
+                                Lang::En => "Move",
+                                Lang::Vi => "Chuyển",
+                            };
+                            let ((), move_resp) = ui
+                                .container(
+                                    Style::row()
+                                        .rounded(8.0)
+                                        .px(8.0)
+                                        .py(5.0)
+                                        .items_center()
+                                        .bg(t.toolbar_bg),
+                                )
+                                .hover(|s| s.bg(t.nav_hover_bg))
+                                .children_with_response(|ui| {
+                                    ui.text(move_label)
+                                        .text_size(12.0)
+                                        .font_medium()
+                                        .text_color(t.on_surface_muted);
+                                });
+                            let move_targets: Vec<(String, String)> = {
+                                let mut list = vec![
+                                    (
+                                        FOLDER_INBOX.to_string(),
+                                        self.system_folder_label(FOLDER_INBOX).to_string(),
+                                    ),
+                                    (
+                                        FOLDER_ARCHIVE.to_string(),
+                                        self.system_folder_label(FOLDER_ARCHIVE).to_string(),
+                                    ),
+                                    (
+                                        FOLDER_TRASH.to_string(),
+                                        self.system_folder_label(FOLDER_TRASH).to_string(),
+                                    ),
+                                ];
+                                for f in &self.folders {
+                                    if !f.is_system {
+                                        list.push((f.slug.clone(), f.name.clone()));
+                                    }
+                                }
+                                list
+                            };
+                            let current_folder = detail.header.folder.clone();
+                            let mut close_move_pop = false;
+                            ui.popover(&move_resp)
+                                .side(Side::Bottom)
+                                .align(Align::End)
+                                .w(210.0)
+                                .children(|ui| {
+                                    ui.column().w_fill().gap(XS).children(|ui| {
+                                        for (slug, name) in &move_targets {
+                                            let is_cur = &current_folder == slug;
+                                            let ((), row_resp) = ui
+                                                .container(
+                                                    Style::row()
+                                                        .w_fill()
+                                                        .rounded(RADIUS_SM)
+                                                        .px(SM)
+                                                        .py(5.0)
+                                                        .items_center()
+                                                        .justify_between(),
+                                                )
+                                                .hover(|s| s.bg(t.surface_hover))
+                                                .children_with_response(|ui| {
+                                                    ui.row().items_center().gap(SM).children(|ui| {
+                                                        ui.icon(IconName::Folder)
+                                                            .size(13)
+                                                            .text_color(t.on_surface_muted);
+                                                        ui.text(name).text_size(LABEL_SM);
+                                                    });
+                                                    if is_cur {
+                                                        ui.icon(IconName::Check)
+                                                            .size(13)
+                                                            .text_color(t.primary);
+                                                    }
+                                                });
+                                            if row_resp.clicked() && !is_cur {
+                                                move_folder_cmd = Some((msg_id.clone(), slug.clone()));
+                                                close_move_pop = true;
+                                            }
+                                        }
+                                    });
+                                });
+                            if close_move_pop {
+                                ui.close_popover();
                             }
-                        });
 
-                        // Attachments Strip directly below email header
-                        if !detail.attachments.is_empty() {
-                            let open_att_tip = match self.lang {
-                                Lang::En => "Open attachment",
-                                Lang::Vi => "Mở tệp đính kèm",
+                            // Create Rule
+                            let rule_label = match self.lang {
+                                Lang::En => "Create Rule",
+                                Lang::Vi => "Tạo quy tắc",
                             };
-                            let save_att_tip = match self.lang {
-                                Lang::En => "Save attachment",
-                                Lang::Vi => "Lưu tệp đính kèm",
+                            let ((), rule_resp) = ui
+                                .container(
+                                    Style::row()
+                                        .rounded(8.0)
+                                        .px(8.0)
+                                        .py(5.0)
+                                        .items_center()
+                                        .bg(t.toolbar_bg),
+                                )
+                                .hover(|s| s.bg(t.nav_hover_bg))
+                                .children_with_response(|ui| {
+                                    ui.text(rule_label)
+                                        .text_size(12.0)
+                                        .font_semibold()
+                                        .text_color(t.primary);
+                                });
+                            if rule_resp.clicked() {
+                                create_rule_sender =
+                                    Some(simplify_sender_addr(&detail.header.from_addr));
+                            }
+
+                            ui.container(Style::column().w(1.0).h(16.0).bg(t.glass_border));
+
+                            // Archive
+                            let archive_label = match self.lang {
+                                Lang::En => "Archive",
+                                Lang::Vi => "Lưu trữ",
                             };
-                            ui.container(
-                                Style::row()
-                                    .w_fill()
-                                    .bg(t.surface_sidebar)
-                                    .border(1.0, t.outline)
-                                    .rounded(RADIUS_DEFAULT)
-                                    .p(SM)
-                                    .gap(SM)
-                                    .flex_wrap(),
-                            )
-                            .children(|ui| {
-                                for (idx, att) in detail.attachments.iter().enumerate() {
-                                    let name = att.filename.as_deref().unwrap_or("attachment.bin");
-                                    let size_label = format_attachment_size(att.size_bytes);
-                                    ui.container(
+                            let ((), arch_resp) = ui
+                                .container(
+                                    Style::row()
+                                        .rounded(8.0)
+                                        .px(8.0)
+                                        .py(5.0)
+                                        .items_center()
+                                        .bg(t.toolbar_bg),
+                                )
+                                .hover(|s| s.bg(t.nav_hover_bg))
+                                .children_with_response(|ui| {
+                                    ui.text(archive_label)
+                                        .text_size(12.0)
+                                        .font_medium()
+                                        .text_color(t.on_surface_muted);
+                                });
+                            if arch_resp.clicked() {
+                                move_folder_cmd =
+                                    Some((msg_id.clone(), FOLDER_ARCHIVE.to_string()));
+                            }
+
+                            // Trash / Delete Permanently
+                            let in_trash = detail.header.folder == FOLDER_TRASH;
+                            let trash_label = if in_trash {
+                                match self.lang {
+                                    Lang::En => "Delete",
+                                    Lang::Vi => "Xóa vĩnh viễn",
+                                }
+                            } else {
+                                match self.lang {
+                                    Lang::En => "Trash",
+                                    Lang::Vi => "Thùng rác",
+                                }
+                            };
+                            let ((), trash_resp) = ui
+                                .container(
+                                    Style::row()
+                                        .rounded(8.0)
+                                        .px(8.0)
+                                        .py(5.0)
+                                        .items_center()
+                                        .bg(t.toolbar_bg),
+                                )
+                                .hover(|s| s.bg(t.danger_hover_bg))
+                                .children_with_response(|ui| {
+                                    ui.text(trash_label)
+                                        .text_size(12.0)
+                                        .font_medium()
+                                        .text_color(t.danger_text);
+                                });
+                            if trash_resp.clicked() {
+                                if in_trash {
+                                    delete_perm_cmd = Some(msg_id.clone());
+                                } else {
+                                    move_folder_cmd =
+                                        Some((msg_id.clone(), FOLDER_TRASH.to_string()));
+                                }
+                            }
+
+                            if detail.html_body.is_some() {
+                                let open_label = match self.lang {
+                                    Lang::En => "Open HTML",
+                                    Lang::Vi => "Mở HTML",
+                                };
+                                let ((), html_resp) = ui
+                                    .container(
                                         Style::row()
-                                            .bg(t.surface)
-                                            .border(1.0, t.outline)
-                                            .rounded(RADIUS_DEFAULT)
+                                            .rounded(8.0)
                                             .px(10.0)
                                             .py(5.0)
-                                            .gap(6.0)
+                                            .bg(t.toolbar_btn_elevated)
+                                            .border(1.0, t.glass_border)
                                             .items_center(),
                                     )
-                                    .children(|ui| {
-                                        ui.icon(IconName::Paperclip)
-                                            .size(13)
-                                            .text_color(t.on_surface_muted);
-                                        ui.text(name).text_size(LABEL_SM).font_medium();
-                                        ui.text(format!("· {size_label}"))
-                                            .text_size(MONO_SM)
-                                            .mono()
-                                            .muted()
-                                            .tabular_nums(true);
-
-                                        if ui
-                                            .button("")
-                                            .icon(IconName::FileOpen)
-                                            .icon_only()
-                                            .tooltip(open_att_tip)
-                                            .ghost()
-                                            .small()
-                                            .clicked()
-                                        {
-                                            open_att_cmd = Some((msg_id.clone(), idx));
-                                        }
-                                        if ui
-                                            .button("")
-                                            .icon(IconName::Download)
-                                            .icon_only()
-                                            .tooltip(save_att_tip)
-                                            .ghost()
-                                            .small()
-                                            .clicked()
-                                        {
-                                            save_att_req =
-                                                Some((msg_id.clone(), idx, name.to_string()));
-                                        }
+                                    .hover(|s| s.bg(t.nav_hover_bg))
+                                    .children_with_response(|ui| {
+                                        ui.text(open_label)
+                                            .text_size(12.0)
+                                            .font_medium()
+                                            .text_color(t.on_surface);
                                     });
+                                if html_resp.clicked() {
+                                    self.send_cmd(AppCommand::OpenHtmlInBrowser(msg_id.clone()));
                                 }
-                            });
-                        }
-
-                        ui.separator();
-
-                        // Pre-computed rich blocks (zero per-frame HTML parsing or block cloning)
-                        let mut rendered_bitmap_indices: HashSet<usize> = HashSet::new();
-                        ui.key(&detail.header.id, |ui| {
-                            ui.container(Style::column().w(content_w).gap(10.0))
-                                .children(|ui| {
-                                    render_rich_block_list(
-                                        ui,
-                                        &view.primary_blocks,
-                                        content_w,
-                                        t,
-                                        &view.bitmaps,
-                                        &mut rendered_bitmap_indices,
-                                    );
-
-                                    if !view.quoted_blocks.is_empty() {
-                                        let toggle_label = match (self.show_quoted_history, self.lang) {
-                                            (false, Lang::En) => "[•••] Show quoted history",
-                                            (true, Lang::En) => "[•••] Hide quoted history",
-                                            (false, Lang::Vi) => "[•••] Hiện lịch sử trích dẫn",
-                                            (true, Lang::Vi) => "[•••] Ẩn lịch sử trích dẫn",
-                                        };
-                                        let ((), pill_resp) = ui
-                                            .container(
-                                                Style::row()
-                                                    .bg(t.surface_sidebar)
-                                                    .border(1.0, t.outline)
-                                                    .rounded(4.0)
-                                                    .px(SM)
-                                                    .py(3.0)
-                                                    .items_center(),
-                                            )
-                                            .hover(|s| s.bg(t.surface_hover))
-                                            .children_with_response(|ui| {
-                                                ui.text(toggle_label).text_size(LABEL_SM).muted();
-                                            });
-                                        if pill_resp.clicked() {
-                                            self.show_quoted_history = !self.show_quoted_history;
-                                        }
-
-                                        if self.show_quoted_history {
-                                            render_rich_block_list(
-                                                ui,
-                                                &view.quoted_blocks,
-                                                content_w,
-                                                t,
-                                                &view.bitmaps,
-                                                &mut rendered_bitmap_indices,
-                                            );
-                                        }
-                                    }
-                                });
+                            }
                         });
-
-                        // Remaining inline CID images not already placed inside layout tables
-                        let remaining_bitmaps: Vec<&CachedBitmap> = view
-                            .bitmaps
-                            .iter()
-                            .enumerate()
-                            .filter(|(idx, _)| !rendered_bitmap_indices.contains(idx))
-                            .map(|(_, b)| b)
-                            .collect();
-                        if !remaining_bitmaps.is_empty() {
-                            ui.row().w_fill().gap(SM).flex_wrap().children(|ui| {
-                                for bmp in remaining_bitmaps {
-                                    let (w, h) = bmp.bitmap.size();
-                                    let (disp_w, disp_h) =
-                                        fit_inline_image(w, h, content_w.min(520.0), 220.0);
-                                    ui.image(&bmp.bitmap)
-                                        .size(disp_w, disp_h)
-                                        .alt(&bmp.label);
-                                }
-                            });
-                        }
                     });
                 });
 
-            // Docked Inline Reply Composer
-            if self.composer.is_some() {
-                self.render_reply_composer(ui, composer_h);
-            }
+                if ui.shortcut_pressed(Shortcut::new('r')) {
+                    self.open_composer(ComposerMode::Reply);
+                } else if ui.shortcut_pressed(Shortcut::new('a')) {
+                    self.open_composer(ComposerMode::ReplyAll);
+                } else if ui.shortcut_pressed(Shortcut::new('f')) {
+                    self.open_composer(ComposerMode::Forward);
+                }
+
+                // Scrollable message header + attachments strip + body
+                let composer_h = if let Some(ref c) = self.composer {
+                    222.0
+                        + if c.show_cc { 34.0 } else { 0.0 }
+                        + if c.show_bcc { 34.0 } else { 0.0 }
+                        + if !c.attachments.is_empty() { 40.0 } else { 0.0 }
+                        + if c.show_quoted { 74.0 } else { 0.0 }
+                } else {
+                    0.0
+                };
+                let scroll_h = (pane_h - 56.0 - composer_h).max(100.0);
+                ui.scroll()
+                    .h(scroll_h)
+                    .w_fill()
+                    .scrollbar(Scrollbar::Hover)
+                    .children(|ui| {
+                        ui.container(
+                            Style::column()
+                                .w_fill()
+                                .px(32.0)
+                                .py(24.0)
+                                .gap(LG),
+                        )
+                        .children(|ui| {
+                            // Email header block
+                            ui.container(Style::column().w_fill().gap(MD)).children(|ui| {
+                                // Subject + right-aligned label pills
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(MD)
+                                    .children(|ui| {
+                                        ui.text(&detail.header.subject)
+                                            .text_size(HEADLINE_LG)
+                                            .font_semibold()
+                                            .text_color(t.on_surface)
+                                            .selectable();
+
+                                        if !detail.header.label_ids.is_empty() {
+                                            ui.row().items_center().gap(6.0).children(|ui| {
+                                                for lid in &detail.header.label_ids {
+                                                    if let Some(lbl) = self
+                                                        .labels
+                                                        .iter()
+                                                        .find(|l| &l.id == lid)
+                                                    {
+                                                        let base =
+                                                            parse_hex_color(&lbl.color_hex);
+                                                        let (bg_tint, fg_col, border_col) =
+                                                            t.label_pill_colors(base);
+                                                        ui.container(
+                                                            Style::row()
+                                                                .bg(bg_tint)
+                                                                .border(1.0, border_col)
+                                                                .rounded(RADIUS_FULL)
+                                                                .px(10.0)
+                                                                .py(3.0)
+                                                                .items_center(),
+                                                        )
+                                                        .children(|ui| {
+                                                            ui.text(&lbl.name)
+                                                                .text_size(11.0)
+                                                                .font_semibold()
+                                                                .text_color(fg_col);
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+
+                                // 40x40 sender initials avatar + sender info + timestamp
+                                let (sender_name, sender_email) =
+                                    split_sender(&detail.header.from_addr);
+                                let sender_initials = avatar_initials(sender_name);
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(MD)
+                                    .children(|ui| {
+                                        ui.row().items_center().gap(12.0).children(|ui| {
+                                            ui.container(
+                                                Style::row()
+                                                    .size(40.0, 40.0)
+                                                    .rounded(RADIUS_FULL)
+                                                    .bg(t.primary)
+                                                    .center(),
+                                            )
+                                            .children(|ui| {
+                                                ui.text(sender_initials)
+                                                    .text_size(14.0)
+                                                    .font_semibold()
+                                                    .text_color(Color::hex(0xFFFFFF));
+                                            });
+
+                                            ui.column().gap(2.0).children(|ui| {
+                                                ui.row().items_center().gap(SM).children(|ui| {
+                                                    ui.text(sender_name)
+                                                        .text_size(14.0)
+                                                        .font_semibold()
+                                                        .text_color(t.on_surface)
+                                                        .selectable();
+                                                    if let Some(email) = sender_email {
+                                                        ui.text(format!("<{email}>"))
+                                                            .text_size(12.0)
+                                                            .mono()
+                                                            .text_color(t.on_surface_muted)
+                                                            .selectable();
+                                                    }
+                                                });
+
+                                                if !detail.header.to_addr.trim().is_empty() {
+                                                    let to_prefix = match self.lang {
+                                                        Lang::En => "To:",
+                                                        Lang::Vi => "Đến:",
+                                                    };
+                                                    ui.text(format!(
+                                                        "{to_prefix} {}",
+                                                        detail.header.to_addr.trim()
+                                                    ))
+                                                    .text_size(12.0)
+                                                    .text_color(t.on_surface_muted)
+                                                    .selectable();
+                                                }
+                                            });
+                                        });
+
+                                        ui.text(format_full_date(detail.header.date_ts, self.lang))
+                                            .text_size(12.0)
+                                            .mono()
+                                            .text_color(t.on_surface_muted)
+                                            .tabular_nums(true);
+                                    });
+                            });
+
+                            // Subtle bottom border under email header
+                            ui.container(Style::row().w_fill().h(1.0).bg(t.glass_border_subtle));
+
+                            // Tactile Glass Attachment Chips
+                            if !detail.attachments.is_empty() {
+                                let open_att_label = match self.lang {
+                                    Lang::En => "Open",
+                                    Lang::Vi => "Mở",
+                                };
+                                let save_att_label = match self.lang {
+                                    Lang::En => "Save",
+                                    Lang::Vi => "Lưu",
+                                };
+                                ui.row().w_fill().gap(SM).flex_wrap().children(|ui| {
+                                    for (idx, att) in detail.attachments.iter().enumerate() {
+                                        let name =
+                                            att.filename.as_deref().unwrap_or("attachment.bin");
+                                        let size_label = format_attachment_size(att.size_bytes);
+                                        let (ext_tag, badge_bg, badge_fg) =
+                                            attachment_badge_info(name, t);
+
+                                        ui.container(
+                                            Style::row()
+                                                .h(44.0)
+                                                .px(12.0)
+                                                .rounded(RADIUS_LG)
+                                                .bg(t.card_idle_bg)
+                                                .border(1.0, t.card_idle_border)
+                                                .gap(10.0)
+                                                .items_center(),
+                                        )
+                                        .children(|ui| {
+                                            ui.container(
+                                                Style::row()
+                                                    .size(28.0, 28.0)
+                                                    .rounded(8.0)
+                                                    .bg(badge_bg)
+                                                    .center(),
+                                            )
+                                            .children(|ui| {
+                                                ui.text(ext_tag)
+                                                    .text_size(10.0)
+                                                    .mono()
+                                                    .font_bold()
+                                                    .text_color(badge_fg);
+                                            });
+
+                                            ui.column().gap(1.0).children(|ui| {
+                                                ui.text(name)
+                                                    .text_size(12.0)
+                                                    .font_semibold()
+                                                    .text_color(t.on_surface);
+                                                ui.text(size_label)
+                                                    .text_size(11.0)
+                                                    .mono()
+                                                    .text_color(t.on_surface_muted)
+                                                    .tabular_nums(true);
+                                            });
+
+                                            ui.container(
+                                                Style::column()
+                                                    .w(1.0)
+                                                    .h(20.0)
+                                                    .bg(t.glass_border_subtle),
+                                            );
+
+                                            let ((), open_resp) = ui
+                                                .container(
+                                                    Style::row()
+                                                        .rounded(6.0)
+                                                        .px(6.0)
+                                                        .py(3.0)
+                                                        .items_center(),
+                                                )
+                                                .hover(|s| s.bg(t.nav_hover_bg))
+                                                .children_with_response(|ui| {
+                                                    ui.text(open_att_label)
+                                                        .text_size(12.0)
+                                                        .font_medium()
+                                                        .text_color(t.primary);
+                                                });
+                                            if open_resp.clicked() {
+                                                open_att_cmd = Some((msg_id.clone(), idx));
+                                            }
+
+                                            let ((), save_resp) = ui
+                                                .container(
+                                                    Style::row()
+                                                        .rounded(6.0)
+                                                        .px(6.0)
+                                                        .py(3.0)
+                                                        .items_center(),
+                                                )
+                                                .hover(|s| s.bg(t.nav_hover_bg))
+                                                .children_with_response(|ui| {
+                                                    ui.text(save_att_label)
+                                                        .text_size(12.0)
+                                                        .font_medium()
+                                                        .text_color(t.on_surface_muted);
+                                                });
+                                            if save_resp.clicked() {
+                                                save_att_req = Some((
+                                                    msg_id.clone(),
+                                                    idx,
+                                                    name.to_string(),
+                                                ));
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+
+                            // Pre-computed rich blocks (zero per-frame HTML parsing or block cloning)
+                            let mut rendered_bitmap_indices: HashSet<usize> = HashSet::new();
+                            ui.key(&detail.header.id, |ui| {
+                                ui.container(Style::column().w(content_w).gap(10.0))
+                                    .children(|ui| {
+                                        render_rich_block_list(
+                                            ui,
+                                            &view.primary_blocks,
+                                            content_w,
+                                            t,
+                                            &view.bitmaps,
+                                            &mut rendered_bitmap_indices,
+                                        );
+
+                                        if !view.quoted_blocks.is_empty() {
+                                            let toggle_label =
+                                                match (self.show_quoted_history, self.lang) {
+                                                    (false, Lang::En) => "[•••] Show quoted history",
+                                                    (true, Lang::En) => "[•••] Hide quoted history",
+                                                    (false, Lang::Vi) => {
+                                                        "[•••] Hiện lịch sử trích dẫn"
+                                                    }
+                                                    (true, Lang::Vi) => {
+                                                        "[•••] Ẩn lịch sử trích dẫn"
+                                                    }
+                                                };
+                                            let ((), pill_resp) = ui
+                                                .container(
+                                                    Style::row()
+                                                        .bg(t.toolbar_bg)
+                                                        .border(1.0, t.glass_border)
+                                                        .rounded(RADIUS_FULL)
+                                                        .px(10.0)
+                                                        .py(4.0)
+                                                        .items_center(),
+                                                )
+                                                .hover(|s| s.bg(t.nav_hover_bg))
+                                                .children_with_response(|ui| {
+                                                    ui.text(toggle_label)
+                                                        .text_size(LABEL_SM)
+                                                        .text_color(t.on_surface_muted);
+                                                });
+                                            if pill_resp.clicked() {
+                                                self.show_quoted_history =
+                                                    !self.show_quoted_history;
+                                            }
+
+                                            if self.show_quoted_history {
+                                                render_rich_block_list(
+                                                    ui,
+                                                    &view.quoted_blocks,
+                                                    content_w,
+                                                    t,
+                                                    &view.bitmaps,
+                                                    &mut rendered_bitmap_indices,
+                                                );
+                                            }
+                                        }
+                                    });
+                            });
+
+                            // Remaining inline CID images not already placed inside layout tables
+                            let remaining_bitmaps: Vec<&CachedBitmap> = view
+                                .bitmaps
+                                .iter()
+                                .enumerate()
+                                .filter(|(idx, _)| !rendered_bitmap_indices.contains(idx))
+                                .map(|(_, b)| b)
+                                .collect();
+                            if !remaining_bitmaps.is_empty() {
+                                ui.row().w_fill().gap(SM).flex_wrap().children(|ui| {
+                                    for bmp in remaining_bitmaps {
+                                        let (w, h) = bmp.bitmap.size();
+                                        let (disp_w, disp_h) =
+                                            fit_inline_image(w, h, content_w.min(520.0), 220.0);
+                                        ui.image(&bmp.bitmap)
+                                            .size(disp_w, disp_h)
+                                            .alt(&bmp.label);
+                                    }
+                                });
+                            }
+                        });
+                    });
+
+                // Docked Inline Reply Composer
+                if self.composer.is_some() {
+                    self.render_reply_composer(ui, composer_h);
+                }
+            });
         });
 
-        if let Some((message_id, is_read)) = set_read_cmd {
-            if let Some(m) = self.messages.iter_mut().find(|m| m.id == message_id) {
-                m.is_read = is_read;
-            }
-            self.send_cmd(AppCommand::SetRead {
-                message_id,
-                is_read,
-            });
-        }
         if let Some((message_id, is_starred)) = set_star_cmd {
             if let Some(m) = self.messages.iter_mut().find(|m| m.id == message_id) {
                 m.is_starred = is_starred;
@@ -3031,9 +3478,9 @@ impl SnapMailApp {
                 ui.container(
                     Style::column()
                         .w_fill()
-                        .border(1.0, t.primary)
-                        .rounded(RADIUS_DEFAULT)
-                        .bg(t.surface)
+                        .border(1.0, t.card_selected_border)
+                        .rounded(RADIUS_LG)
+                        .bg(t.card_idle_bg)
                         .p(1.0),
                 )
                 .children(|ui| {
@@ -3042,8 +3489,8 @@ impl SnapMailApp {
                         Style::row()
                             .w_fill()
                             .h(36.0)
-                            .bg(t.surface_sidebar)
-                            .rounded_t(RADIUS_DEFAULT - 1.0)
+                            .bg(t.toolbar_bg)
+                            .rounded_t(RADIUS_LG - 1.0)
                             .px(MD)
                             .items_center()
                             .justify_between()
@@ -3057,8 +3504,8 @@ impl SnapMailApp {
                                 ui.text(to_label).text_size(LABEL_SM).muted();
                                 ui.container(
                                     Style::row()
-                                        .bg(t.surface)
-                                        .border(1.0, t.outline)
+                                        .bg(t.glass_search)
+                                        .border(1.0, t.glass_border_subtle)
                                         .rounded(RADIUS_SM)
                                         .px(SM)
                                         .py(2.0)
@@ -3097,14 +3544,14 @@ impl SnapMailApp {
                         });
                     });
 
-                    ui.separator();
+                    ui.container(Style::row().w_fill().h(1.0).bg(t.glass_border_subtle));
 
                     if c.show_cc {
                         ui.container(
                             Style::row()
                                 .w_fill()
                                 .h(32.0)
-                                .bg(t.surface_sidebar)
+                                .bg(t.toolbar_bg)
                                 .px(MD)
                                 .items_center()
                                 .gap(SM),
@@ -3117,7 +3564,7 @@ impl SnapMailApp {
                                 .w_fill()
                                 .placeholder(to_placeholder);
                         });
-                        ui.separator();
+                        ui.container(Style::row().w_fill().h(1.0).bg(t.glass_border_subtle));
                     }
 
                     if c.show_bcc {
@@ -3125,7 +3572,7 @@ impl SnapMailApp {
                             Style::row()
                                 .w_fill()
                                 .h(32.0)
-                                .bg(t.surface_sidebar)
+                                .bg(t.toolbar_bg)
                                 .px(MD)
                                 .items_center()
                                 .gap(SM),
@@ -3138,7 +3585,7 @@ impl SnapMailApp {
                                 .w_fill()
                                 .placeholder(to_placeholder);
                         });
-                        ui.separator();
+                        ui.container(Style::row().w_fill().h(1.0).bg(t.glass_border_subtle));
                     }
 
                     // Body editor + quoted toggle pill
@@ -3154,14 +3601,14 @@ impl SnapMailApp {
                             let ((), q_resp) = ui
                                 .container(
                                     Style::row()
-                                        .bg(t.surface_sidebar)
-                                        .border(1.0, t.outline)
-                                        .rounded(4.0)
-                                        .px(SM)
-                                        .py(2.0)
+                                        .bg(t.toolbar_bg)
+                                        .border(1.0, t.glass_border)
+                                        .rounded(RADIUS_FULL)
+                                        .px(10.0)
+                                        .py(3.0)
                                         .items_center(),
                                 )
-                                .hover(|s| s.bg(t.surface_hover))
+                                .hover(|s| s.bg(t.nav_hover_bg))
                                 .children_with_response(|ui| {
                                     ui.text(quote_label).text_size(LABEL_SM).muted();
                                 });
@@ -3189,11 +3636,11 @@ impl SnapMailApp {
                         });
 
                     if !c.attachments.is_empty() {
-                        ui.separator();
+                        ui.container(Style::row().w_fill().h(1.0).bg(t.glass_border_subtle));
                         ui.container(
                             Style::row()
                                 .w_fill()
-                                .bg(t.surface_sidebar)
+                                .bg(t.toolbar_bg)
                                 .px(MD)
                                 .py(4.0)
                                 .gap(6.0)
@@ -3204,8 +3651,8 @@ impl SnapMailApp {
                                 let size_str = format_attachment_size(att.bytes.len());
                                 ui.container(
                                     Style::row()
-                                        .bg(t.surface)
-                                        .border(1.0, t.outline)
+                                        .bg(t.card_idle_bg)
+                                        .border(1.0, t.glass_border_subtle)
                                         .rounded(RADIUS_SM)
                                         .px(6.0)
                                         .py(2.0)
@@ -3238,15 +3685,15 @@ impl SnapMailApp {
                         });
                     }
 
-                    ui.separator();
+                    ui.container(Style::row().w_fill().h(1.0).bg(t.glass_border_subtle));
 
                     // Footer bar (40px)
                     ui.container(
                         Style::row()
                             .w_fill()
                             .h(40.0)
-                            .bg(t.surface_sidebar)
-                            .rounded_b(RADIUS_DEFAULT - 1.0)
+                            .bg(t.toolbar_bg)
+                            .rounded_b(RADIUS_LG - 1.0)
                             .px(MD)
                             .items_center()
                             .justify_between()
@@ -3452,17 +3899,21 @@ impl App for SnapMailApp {
         }
 
         let (win_w, win_h) = ui.window_size();
-        let body_h = (win_h - 41.0).max(100.0);
-        let reading_pane_w = (win_w - SIDEBAR_WIDTH - LIST_PANE_WIDTH - 2.0).max(200.0);
+        let body_h = (win_h - TITLEBAR_HEIGHT - 1.0 - WORKSPACE_GAP * 2.0).max(100.0);
+        let reading_pane_w = (win_w - SIDEBAR_WIDTH - LIST_PANE_WIDTH - WORKSPACE_GAP * 4.0).max(240.0);
 
-        ui.column().fill().bg(self.theme.surface).children(|ui| {
+        ui.column().fill().bg(self.theme.backdrop).children(|ui| {
             self.render_top_bar(ui);
-            ui.separator();
-            ui.row().w_fill().h(body_h).children(|ui| {
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .h_fill()
+                    .p(WORKSPACE_GAP)
+                    .gap(WORKSPACE_GAP),
+            )
+            .children(|ui| {
                 self.render_sidebar(ui);
-                ui.vertical_separator();
                 self.render_message_list(ui);
-                ui.vertical_separator();
                 self.render_reading_pane(ui, reading_pane_w, body_h);
             });
         });
@@ -3887,40 +4338,44 @@ fn toolbar_action_btn(
     key_hint: Option<&str>,
     active: bool,
 ) -> bool {
-    let bg = if active { t.primary_tint } else { t.surface };
-    let border = if active { t.primary } else { t.outline };
-    let text_color = if active { t.primary } else { t.on_surface };
+    let bg = if active {
+        t.toolbar_btn_elevated
+    } else {
+        t.toolbar_bg
+    };
+    let border = if active { t.primary } else { t.toolbar_bg };
+    let text_color = if active { t.primary } else { t.on_surface_muted };
 
     let ((), resp) = ui
         .container(
             Style::row()
                 .bg(bg)
                 .border(1.0, border)
-                .rounded(RADIUS_SM)
-                .px(SM)
-                .py(XS)
+                .rounded(8.0)
+                .px(8.0)
+                .py(5.0)
                 .gap(5.0)
                 .items_center(),
         )
         .hover(|s| {
             if active {
-                s.bg(t.primary_tint)
+                s.bg(t.toolbar_btn_elevated)
             } else {
-                s.bg(t.surface_hover)
+                s.bg(t.nav_hover_bg)
             }
         })
         .children_with_response(|ui| {
             ui.icon(icon).size(13).text_color(text_color);
             ui.text(label)
-                .text_size(LABEL_SM)
+                .text_size(12.0)
                 .font_medium()
                 .text_color(text_color);
             if let Some(k) = key_hint {
                 ui.container(
                     Style::row()
-                        .bg(t.surface_sidebar)
-                        .border(1.0, t.outline)
-                        .rounded(3.0)
+                        .bg(t.glass_pill)
+                        .border(1.0, t.glass_border_subtle)
+                        .rounded(4.0)
                         .px(4.0)
                         .py(1.0)
                         .items_center(),
@@ -4057,19 +4512,25 @@ fn render_rich_block_list(
 fn sidebar_nav_row(
     ui: &mut Ui<'_>,
     t: Theme,
-    icon: IconName,
-    dot_color: Option<Color>,
+    soft_icon: Option<&Bitmap>,
+    fallback_icon: IconName,
     label: &str,
     badge: Option<usize>,
+    primary_badge: bool,
     active: bool,
 ) -> bool {
     let row_bg = if active {
-        t.primary_tint
+        t.nav_active_bg
     } else {
-        t.surface_sidebar
+        t.glass_sidebar
+    };
+    let row_border = if active {
+        t.nav_active_border
+    } else {
+        t.glass_sidebar
     };
     let text_color = if active {
-        t.on_primary_tint
+        t.on_surface
     } else {
         t.on_surface_muted
     };
@@ -4083,35 +4544,31 @@ fn sidebar_nav_row(
         .container(
             Style::row()
                 .w_fill()
+                .h(36.0)
                 .bg(row_bg)
-                .rounded(RADIUS_DEFAULT)
+                .border(1.0, row_border)
+                .rounded(RADIUS_LG)
                 .px(10.0)
-                .py(6.0)
                 .items_center()
                 .justify_between(),
         )
         .hover(|s| {
             if active {
-                s.bg(t.primary_tint)
+                s.bg(t.nav_active_bg)
             } else {
-                s.bg(t.surface_hover)
+                s.bg(t.nav_hover_bg)
             }
         })
         .children_with_response(|ui| {
-            ui.row().items_center().gap(SM).children(|ui| {
-                if let Some(dot) = dot_color {
-                    ui.container(
-                        Style::row()
-                            .size(8.0, 8.0)
-                            .rounded(RADIUS_FULL)
-                            .bg(dot),
-                    );
+            ui.row().items_center().gap(10.0).children(|ui| {
+                if let Some(bmp) = soft_icon {
+                    ui.image(bmp).size(20.0, 20.0).alt(label);
                 } else {
-                    ui.icon(icon).size(15).text_color(icon_color);
+                    ui.icon(fallback_icon).size(16).text_color(icon_color);
                 }
                 let lbl = ui
                     .text(label)
-                    .text_size(LABEL_MD)
+                    .text_size(13.0)
                     .text_color(text_color)
                     .truncate();
                 if active {
@@ -4121,15 +4578,84 @@ fn sidebar_nav_row(
                 }
             });
             if let Some(count) = badge {
-                ui.text(count.to_string())
-                    .text_size(LABEL_SM)
-                    .font_semibold()
-                    .text_color(t.primary)
-                    .tabular_nums(true);
+                if primary_badge {
+                    ui.container(
+                        Style::row()
+                            .bg(t.primary)
+                            .rounded(RADIUS_FULL)
+                            .px(7.0)
+                            .py(2.0)
+                            .items_center(),
+                    )
+                    .children(|ui| {
+                        ui.text(count.to_string())
+                            .text_size(11.0)
+                            .mono()
+                            .font_semibold()
+                            .text_color(Color::hex(0xFFFFFF))
+                            .tabular_nums(true);
+                    });
+                } else {
+                    ui.container(
+                        Style::row()
+                            .bg(t.glass_pill)
+                            .border(1.0, t.glass_border_subtle)
+                            .rounded(RADIUS_FULL)
+                            .px(7.0)
+                            .py(2.0)
+                            .items_center(),
+                    )
+                    .children(|ui| {
+                        ui.text(count.to_string())
+                            .text_size(11.0)
+                            .mono()
+                            .font_medium()
+                            .text_color(t.on_surface_muted)
+                            .tabular_nums(true);
+                    });
+                }
             }
         });
 
     resp.clicked()
+}
+
+fn avatar_initials(name_or_email: &str) -> String {
+    let clean = name_or_email.trim();
+    if clean.is_empty() {
+        return "SM".to_string();
+    }
+    let name_part = clean.split('@').next().unwrap_or(clean).trim();
+    let words: Vec<&str> = name_part
+        .split(|c: char| c.is_whitespace() || c == '.' || c == '_' || c == '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() >= 2 {
+        let first = words[0].chars().next().unwrap_or('S');
+        let last = words[words.len() - 1].chars().next().unwrap_or('M');
+        format!("{}{}", first.to_uppercase(), last.to_uppercase())
+    } else {
+        let mut chars = name_part.chars();
+        let a = chars.next().unwrap_or('S');
+        let b = chars.next().unwrap_or('M');
+        format!("{}{}", a.to_uppercase(), b.to_uppercase())
+    }
+}
+
+fn attachment_badge_info(filename: &str, t: Theme) -> (&'static str, Color, Color) {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => ("PDF", t.badge_pdf_bg, t.badge_pdf_fg),
+        "xls" | "xlsx" | "xlsm" => ("XLS", t.badge_xls_bg, t.badge_xls_fg),
+        "csv" => ("CSV", t.badge_xls_bg, t.badge_xls_fg),
+        "doc" | "docx" => ("DOC", t.badge_doc_bg, t.badge_doc_fg),
+        "txt" | "md" => ("TXT", t.badge_doc_bg, t.badge_doc_fg),
+        _ => ("FILE", t.badge_generic_bg, t.badge_generic_fg),
+    }
 }
 
 fn format_hhmm(ts: i64) -> String {
