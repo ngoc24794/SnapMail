@@ -78,7 +78,8 @@ impl MailStore {
                 VALUES ('delete', old.rowid, old.subject, old.sender, old.plain_body);
             END;
 
-            CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+            DROP TRIGGER IF EXISTS messages_au;
+            CREATE TRIGGER messages_au AFTER UPDATE OF subject, sender, plain_body ON messages BEGIN
                 INSERT INTO messages_fts(messages_fts, rowid, subject, sender, plain_body)
                 VALUES ('delete', old.rowid, old.subject, old.sender, old.plain_body);
                 INSERT INTO messages_fts(rowid, subject, sender, plain_body)
@@ -134,6 +135,7 @@ impl MailStore {
         let store = Self { conn, blobs };
         store.migrate_schema()?;
         store.backfill_thread_headers()?;
+        store.backfill_to_addr()?;
         Ok(store)
     }
 
@@ -151,6 +153,7 @@ impl MailStore {
             "ALTER TABLE messages ADD COLUMN references_header TEXT",
             "ALTER TABLE messages ADD COLUMN folder TEXT NOT NULL DEFAULT 'inbox'",
             "ALTER TABLE messages ADD COLUMN is_starred INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN to_addr TEXT NOT NULL DEFAULT ''",
         ] {
             if let Err(err) = self.conn.execute(sql, []) {
                 let msg = err.to_string();
@@ -184,6 +187,37 @@ impl MailStore {
                         "UPDATE messages SET message_id_header = ?1, in_reply_to = ?2, references_header = ?3 WHERE id = ?4",
                         params![msg_id, parsed.in_reply_to, parsed.references_header, id],
                     );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn backfill_to_addr(&self) -> Result<(), MailError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, raw_blob_path FROM messages WHERE to_addr = ''")
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(map_sqlite_err)?;
+        let mut pending = Vec::new();
+        for row in rows {
+            pending.push(row.map_err(map_sqlite_err)?);
+        }
+        drop(stmt);
+
+        for (id, blob_path) in pending {
+            if let Ok(raw) = self.blobs.read_raw(Path::new(&blob_path)) {
+                if let Ok(parsed) = parse_raw_email(&raw) {
+                    if !parsed.to.trim().is_empty() {
+                        self.conn
+                            .execute(
+                                "UPDATE messages SET to_addr = ?1 WHERE id = ?2",
+                                params![parsed.to.trim(), id],
+                            )
+                            .map_err(map_sqlite_err)?;
+                    }
                 }
             }
         }
@@ -431,8 +465,8 @@ impl MailStore {
                 "INSERT OR IGNORE INTO messages (
                     id, account_id, remote_uid, subject, sender, date_ts,
                     snippet, plain_body, raw_blob_path, is_read, has_attachments,
-                    message_id_header, in_reply_to, references_header
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13)",
+                    message_id_header, in_reply_to, references_header, to_addr
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     id,
                     account_id,
@@ -447,6 +481,7 @@ impl MailStore {
                     parsed.message_id_header,
                     parsed.in_reply_to,
                     parsed.references_header,
+                    parsed.to,
                 ],
             )
             .map_err(map_sqlite_err)?;
@@ -504,10 +539,14 @@ impl MailStore {
         } else {
             outgoing.from.trim().to_string()
         };
-        let to_addr = if outgoing.to.is_empty() {
-            parsed.as_ref().map(|p| p.to.clone()).unwrap_or_default()
-        } else {
+        let to_addr = if !outgoing.to.is_empty() {
             outgoing.to.join(", ")
+        } else if !outgoing.cc.is_empty() {
+            outgoing.cc.join(", ")
+        } else if !outgoing.bcc.is_empty() {
+            outgoing.bcc.join(", ")
+        } else {
+            parsed.as_ref().map(|p| p.to.clone()).unwrap_or_default()
         };
         let date_ts = parsed
             .as_ref()
@@ -550,8 +589,8 @@ impl MailStore {
                 "INSERT INTO messages (
                     id, account_id, remote_uid, subject, sender, date_ts,
                     snippet, plain_body, raw_blob_path, is_read, has_attachments,
-                    message_id_header, in_reply_to, references_header, folder, is_starred
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, 0)",
+                    message_id_header, in_reply_to, references_header, folder, is_starred, to_addr
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, 0, ?15)",
                 params![
                     id,
                     account_id,
@@ -567,6 +606,7 @@ impl MailStore {
                     in_reply_to,
                     references_header,
                     FOLDER_SENT,
+                    to_addr,
                 ],
             )
             .map_err(map_sqlite_err)?;
@@ -600,7 +640,7 @@ impl MailStore {
 
         let mut sql = String::from(
             "SELECT id, account_id, remote_uid, subject, sender, date_ts, snippet, is_read, has_attachments,
-                    message_id_header, in_reply_to, references_header, folder, is_starred
+                    message_id_header, in_reply_to, references_header, folder, is_starred, to_addr
              FROM messages WHERE 1=1",
         );
         let mut bind_values: Vec<Value> = Vec::new();
@@ -661,7 +701,7 @@ impl MailStore {
 
         let mut sql = String::from(
             "SELECT m.id, m.account_id, m.remote_uid, m.subject, m.sender, m.date_ts, m.snippet, m.is_read, m.has_attachments,
-                    m.message_id_header, m.in_reply_to, m.references_header, m.folder, m.is_starred
+                    m.message_id_header, m.in_reply_to, m.references_header, m.folder, m.is_starred, m.to_addr
              FROM messages_fts f
              JOIN messages m ON m.rowid = f.rowid
              WHERE messages_fts MATCH ?1",
@@ -690,14 +730,14 @@ impl MailStore {
             .conn
             .query_row(
                 "SELECT id, account_id, remote_uid, subject, sender, date_ts, snippet, is_read, has_attachments,
-                        message_id_header, in_reply_to, references_header, folder, is_starred,
+                        message_id_header, in_reply_to, references_header, folder, is_starred, to_addr,
                         plain_body, raw_blob_path
                  FROM messages WHERE id = ?1",
                 params![message_id],
                 |row| {
                     let header = row_to_header(row)?;
-                    let plain_body: String = row.get(14)?;
-                    let raw_blob_path: String = row.get(15)?;
+                    let plain_body: String = row.get(15)?;
+                    let raw_blob_path: String = row.get(16)?;
                     Ok((header, plain_body, raw_blob_path))
                 },
             )
@@ -1392,7 +1432,7 @@ pub(crate) fn row_to_header(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message
         remote_uid: row.get(2)?,
         subject: row.get(3)?,
         from_addr: row.get(4)?,
-        to_addr: String::new(),
+        to_addr: row.get::<_, Option<String>>(14)?.unwrap_or_default(),
         date_ts: row.get(5)?,
         snippet: row.get(6)?,
         is_read: row.get::<_, i64>(7)? != 0,

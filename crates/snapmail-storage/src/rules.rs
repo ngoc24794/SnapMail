@@ -252,7 +252,7 @@ impl MailStore {
             .conn()
             .query_row(
                 "SELECT id, account_id, remote_uid, subject, sender, date_ts, snippet, is_read, has_attachments,
-                        message_id_header, in_reply_to, references_header, folder, is_starred
+                        message_id_header, in_reply_to, references_header, folder, is_starred, to_addr
                  FROM messages WHERE id = ?1",
                 params![message_id],
                 crate::store::row_to_header,

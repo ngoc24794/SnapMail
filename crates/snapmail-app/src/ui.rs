@@ -318,7 +318,49 @@ impl SnapMailApp {
 
     fn select_nav(&mut self, nav: NavTarget) {
         self.active_nav = nav;
+        self.selected_id = None;
+        self.selected_view = None;
+        self.composer = None;
         self.dispatch_current_filter();
+    }
+
+    fn apply_messages_loaded(&mut self, list: Vec<MessageHeader>) {
+        self.messages = list;
+        if let Some(ref sel_id) = self.selected_id {
+            if let Some(updated_hdr) = self.messages.iter().find(|m| &m.id == sel_id).cloned() {
+                if let Some(ref mut view_rc) = self.selected_view {
+                    let mut cloned = CachedMessageView {
+                        detail: view_rc.detail.clone(),
+                        primary_blocks: view_rc.primary_blocks.clone(),
+                        quoted_blocks: view_rc.quoted_blocks.clone(),
+                        bitmaps: view_rc.bitmaps.clone(),
+                    };
+                    cloned.detail.header = updated_hdr;
+                    let new_rc = Rc::new(cloned);
+                    *view_rc = Rc::clone(&new_rc);
+                    self.view_cache.insert(sel_id.clone(), new_rc);
+                }
+            } else {
+                self.selected_id = None;
+                self.selected_view = None;
+            }
+        }
+        let is_drafts_nav =
+            matches!(&self.active_nav, NavTarget::Folder(f) if f == FOLDER_DRAFTS);
+        if is_drafts_nav {
+            self.selected_id = None;
+            self.selected_view = None;
+        } else if self.selected_id.is_none() {
+            if let Some(first) = self.messages.first() {
+                let first_id = first.id.clone();
+                self.selected_id = Some(first_id.clone());
+                if let Some(cached) = self.view_cache.get(&first_id) {
+                    self.selected_view = Some(cached);
+                } else {
+                    self.send_cmd(AppCommand::SelectMessage(first_id));
+                }
+            }
+        }
     }
 
     fn open_compose_modal(&mut self) {
@@ -654,39 +696,7 @@ impl SnapMailApp {
                         self.last_synced_count = Some(count);
                     }
                     AppEvent::MessagesLoaded(list) => {
-                        self.messages = list;
-                        if let Some(ref sel_id) = self.selected_id {
-                            if let Some(updated_hdr) =
-                                self.messages.iter().find(|m| &m.id == sel_id).cloned()
-                            {
-                                if let Some(ref mut view_rc) = self.selected_view {
-                                    let mut cloned = CachedMessageView {
-                                        detail: view_rc.detail.clone(),
-                                        primary_blocks: view_rc.primary_blocks.clone(),
-                                        quoted_blocks: view_rc.quoted_blocks.clone(),
-                                        bitmaps: view_rc.bitmaps.clone(),
-                                    };
-                                    cloned.detail.header = updated_hdr;
-                                    let new_rc = Rc::new(cloned);
-                                    *view_rc = Rc::clone(&new_rc);
-                                    self.view_cache.insert(sel_id.clone(), new_rc);
-                                }
-                            } else {
-                                self.selected_id = None;
-                                self.selected_view = None;
-                            }
-                        }
-                        if self.selected_id.is_none() {
-                            if let Some(first) = self.messages.first() {
-                                let first_id = first.id.clone();
-                                self.selected_id = Some(first_id.clone());
-                                if let Some(cached) = self.view_cache.get(&first_id) {
-                                    self.selected_view = Some(cached);
-                                } else {
-                                    self.send_cmd(AppCommand::SelectMessage(first_id));
-                                }
-                            }
-                        }
+                        self.apply_messages_loaded(list);
                     }
                     AppEvent::MessageBodyLoaded(_) => {}
                     AppEvent::FoldersLoaded(folders) => {
@@ -901,6 +911,20 @@ impl SnapMailApp {
             (Lang::Vi, FOLDER_ARCHIVE) => "Lưu trữ",
             (Lang::Vi, FOLDER_TRASH) => "Thùng rác",
             _ => "Folder",
+        }
+    }
+
+    fn folder_display_name(&self, folder_key: &str) -> String {
+        match folder_key {
+            FOLDER_INBOX | FOLDER_SENT | FOLDER_DRAFTS | FOLDER_ARCHIVE | FOLDER_TRASH => {
+                self.system_folder_label(folder_key).to_string()
+            }
+            _ => self
+                .folders
+                .iter()
+                .find(|f| f.id == folder_key || f.slug == folder_key)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| folder_key.to_string()),
         }
     }
 
@@ -1945,10 +1969,16 @@ impl SnapMailApp {
                                                                 );
                                                             }
                                                             let sender_text = if is_sent_view {
-                                                                format!(
-                                                                    "To: {}",
-                                                                    short_sender(&msg.to_addr)
-                                                                )
+                                                                let raw_to = msg.to_addr.trim();
+                                                                let recipient = if raw_to.is_empty() {
+                                                                    match self.lang {
+                                                                        Lang::En => "(No recipient)",
+                                                                        Lang::Vi => "(Không có người nhận)",
+                                                                    }
+                                                                } else {
+                                                                    short_sender(raw_to)
+                                                                };
+                                                                format!("To: {recipient}")
                                                             } else {
                                                                 short_sender(&msg.from_addr)
                                                                     .to_string()
@@ -2184,9 +2214,25 @@ impl SnapMailApp {
 
         ui.container(Style::column().w(pane_w).h(pane_h).bg(t.surface).overflow_hidden()).children(|ui| {
         let Some(view) = self.selected_view.clone() else {
-                let empty_msg = match self.lang {
-                    Lang::En => "Select a message to read",
-                    Lang::Vi => "Chọn một email để đọc",
+                let is_drafts_view =
+                    matches!(&self.active_nav, NavTarget::Folder(f) if f == FOLDER_DRAFTS);
+                let empty_msg = if is_drafts_view {
+                    if self.drafts.is_empty() {
+                        match self.lang {
+                            Lang::En => "No drafts",
+                            Lang::Vi => "Chưa có thư nháp",
+                        }
+                    } else {
+                        match self.lang {
+                            Lang::En => "Select a draft to edit",
+                            Lang::Vi => "Chọn một thư nháp để chỉnh sửa",
+                        }
+                    }
+                } else {
+                    match self.lang {
+                        Lang::En => "Select a message to read",
+                        Lang::Vi => "Chọn một email để đọc",
+                    }
                 };
                 ui.container(Style::column().fill().items_center().justify_center().p(XL))
                     .children(|ui| {
@@ -2221,7 +2267,7 @@ impl SnapMailApp {
                             .py(XS),
                     )
                     .children(|ui| {
-                        ui.text(self.active_nav_title())
+                        ui.text(self.folder_display_name(&detail.header.folder))
                             .text_size(LABEL_SM)
                             .font_medium()
                             .muted();
@@ -2648,6 +2694,17 @@ impl SnapMailApp {
                                         .muted()
                                         .tabular_nums(true);
                                 });
+
+                            if !detail.header.to_addr.trim().is_empty() {
+                                let to_prefix = match self.lang {
+                                    Lang::En => "To:",
+                                    Lang::Vi => "Đến:",
+                                };
+                                ui.text(format!("{to_prefix} {}", detail.header.to_addr.trim()))
+                                    .text_size(LABEL_SM)
+                                    .muted()
+                                    .selectable();
+                            }
                         });
 
                         // Attachments Strip directly below email header
@@ -4029,5 +4086,23 @@ mod tests {
         let (bg_d, fg_d) = dark.label_tint(vip);
         assert_ne!(bg_d, bg_l);
         assert_ne!(fg_d, fg_l);
+    }
+
+    #[test]
+    fn switching_to_drafts_or_empty_messages_clears_selection() {
+        let mut app = SnapMailApp::new();
+        app.selected_id = Some("m1".to_string());
+        app.selected_view = Some(dummy_view("m1"));
+
+        app.select_nav(NavTarget::Folder(FOLDER_DRAFTS.to_string()));
+        assert!(app.selected_id.is_none());
+        assert!(app.selected_view.is_none());
+
+        app.select_nav(NavTarget::Folder(FOLDER_INBOX.to_string()));
+        app.selected_id = Some("m1".to_string());
+        app.selected_view = Some(dummy_view("m1"));
+        app.apply_messages_loaded(Vec::new());
+        assert!(app.selected_id.is_none());
+        assert!(app.selected_view.is_none());
     }
 }

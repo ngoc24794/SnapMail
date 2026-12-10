@@ -644,6 +644,16 @@ fn save_sent_message_and_extract_attachment() {
 
     assert_eq!(saved.folder, FOLDER_SENT);
     assert!(saved.is_read);
+    assert_eq!(saved.to_addr, "client@partner.vn");
+
+    let sent_list = store
+        .list_messages(&MessageFilter {
+            folder: Some(FOLDER_SENT.to_string()),
+            ..Default::default()
+        })
+        .expect("list sent");
+    assert_eq!(sent_list.len(), 1);
+    assert_eq!(sent_list[0].to_addr, "client@partner.vn");
     assert_eq!(
         saved.message_id_header.as_deref(),
         Some("sent-123@huongvietgroup.com")
@@ -659,4 +669,68 @@ fn save_sent_message_and_extract_attachment() {
         .expect("extract attachment from store");
     assert_eq!(att.filename, "hop-dong-thiet-bi.pdf");
     assert_eq!(att.bytes, b"%PDF-1.4\n");
+}
+
+#[test]
+fn migration_backfills_to_addr_from_eml_blob() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("backfill.db");
+    let blobs_root = dir.path().join("blobs");
+
+    let raw_eml = b"From: Me <me@example.vn>\r\nTo: backfilled@partner.vn\r\nSubject: Sent earlier\r\n\r\nBody\r\n";
+    let blob_store = snapmail_storage::BlobStore::new(&blobs_root).expect("blob store");
+    let (_sha, rel_path) = blob_store.write_raw(raw_eml).expect("write blob");
+    let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                protocol TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                remote_uid TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                date_ts INTEGER NOT NULL,
+                snippet TEXT NOT NULL,
+                plain_body TEXT NOT NULL,
+                raw_blob_path TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                folder TEXT NOT NULL DEFAULT 'sent',
+                UNIQUE(account_id, remote_uid)
+            );
+            ",
+        )
+        .expect("create legacy schema");
+        conn.execute(
+            "INSERT INTO accounts (id, email, protocol, host, port) VALUES ('acc1', 'me@example.vn', 'pop3s', 'mail.example.vn', 995)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, remote_uid, subject, sender, date_ts, snippet, plain_body, raw_blob_path, is_read, has_attachments, folder)
+             VALUES ('m1', 'acc1', 'sent-1', 'Sent earlier', 'Me <me@example.vn>', 1700000000, 'Body', 'Body', ?1, 1, 0, 'sent')",
+            rusqlite::params![rel_str],
+        )
+        .unwrap();
+    }
+
+    let store = MailStore::open(&db_path, &blobs_root).expect("open migrated store");
+    let sent = store
+        .list_messages(&MessageFilter {
+            folder: Some(FOLDER_SENT.to_string()),
+            ..Default::default()
+        })
+        .expect("list sent");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to_addr, "backfilled@partner.vn");
 }
