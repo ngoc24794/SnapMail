@@ -94,6 +94,13 @@ impl MessageViewCache {
     }
 }
 
+fn load_brand_logo() -> Option<Bitmap> {
+    let dyn_img = image::load_from_memory(include_bytes!("../assets/snapmail-icon-64.png")).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Bitmap::from_rgba(w, h, rgba.into_raw())
+}
+
 fn build_cached_view(payload: LoadedMessagePayload) -> Rc<CachedMessageView> {
     let bitmaps = payload
         .inline_images
@@ -254,6 +261,7 @@ pub struct SnapMailApp {
     pub(crate) pending_rule_for_sender: Option<String>,
     rules: Vec<MailRule>,
     settings_modal: SettingsModalState,
+    brand_logo: Option<Bitmap>,
 }
 
 impl SnapMailApp {
@@ -310,6 +318,7 @@ impl SnapMailApp {
             pending_rule_for_sender: None,
             rules: Vec::new(),
             settings_modal: SettingsModalState::new(),
+            brand_logo: load_brand_logo(),
         }
     }
 
@@ -1020,7 +1029,11 @@ impl SnapMailApp {
                 .drag_window()
                 .children_with_response(|ui| {
                     ui.row().items_center().gap(SM).children(|ui| {
-                        ui.icon(IconName::Mail).size(16).text_color(t.primary);
+                        if let Some(ref logo) = self.brand_logo {
+                            ui.image(logo).size(22.0, 22.0).alt("SnapMail");
+                        } else {
+                            ui.icon(IconName::Mail).size(16).text_color(t.primary);
+                        }
                         ui.text("SnapMail").text_size(14.0).font_semibold();
                         ui.container(
                             Style::row()
