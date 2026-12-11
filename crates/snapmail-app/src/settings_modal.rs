@@ -2,11 +2,12 @@ use std::sync::OnceLock;
 
 use cpui::{Color, IconName, Key, Scrollbar, Style, Ui};
 use snapmail_core::{
-    new_id, AccountSettings, AppCommand, ConnectionTestResult, Folder, Label, MailRule,
-    RuleActions, RuleConditions, RuleMatchMode, TlsMode, FOLDER_ARCHIVE, FOLDER_INBOX,
+    new_id, AccountSettings, AppCommand, ConnectionTestResult, EmailSignature, Folder, Label,
+    MailRule, RuleActions, RuleConditions, RuleMatchMode, TlsMode, FOLDER_ARCHIVE, FOLDER_INBOX,
     FOLDER_TRASH,
 };
 
+use crate::i18n::{self, Lang};
 use crate::icons::SoftIcons;
 use crate::theme::{
     Theme, BODY_SM, HEADLINE_LG, LABEL_MD, LABEL_PALETTE, LABEL_SM, LG, MD, MONO_SM, RADIUS_DEFAULT,
@@ -28,7 +29,16 @@ pub enum SettingsTab {
     Accounts,
     MailRules,
     FoldersLabels,
+    Signatures,
     General,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsModalAction {
+    None,
+    SaveSignature(EmailSignature),
+    DeleteSignature(String),
+    ReorderRules(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,8 +68,10 @@ pub struct SettingsModalState {
     is_testing_connection: bool,
     connection_result: Option<ConnectionTestResult>,
     account_banner: Option<StatusBanner>,
+    account_form_dirty: bool,
 
     // Mail Rules editor state
+    has_initialized_rule_selection: bool,
     editing_rule_id: Option<String>,
     editing_rule_priority: i32,
     rule_name: String,
@@ -86,6 +98,16 @@ pub struct SettingsModalState {
     editing_label_name: String,
     editing_label_color: String,
     folders_banner: Option<StatusBanner>,
+
+    // Signatures editor state
+    has_initialized_sig_selection: bool,
+    editing_sig_id: Option<String>,
+    sig_name: String,
+    sig_body: String,
+    sig_is_default: bool,
+    sig_include_on_new: bool,
+    sig_include_on_reply: bool,
+    sig_banner: Option<StatusBanner>,
 
     // General tab pending changes (synced to SnapMailApp)
     pub pending_theme_is_dark: Option<bool>,
@@ -114,13 +136,15 @@ impl SettingsModalState {
             pop3_port_str: "995".to_string(),
             pop3_tls: TlsMode::ImplicitTls,
             smtp_host: String::new(),
-            smtp_port_str: "465".to_string(),
-            smtp_tls: TlsMode::ImplicitTls,
+            smtp_port_str: "587".to_string(),
+            smtp_tls: TlsMode::StartTls,
             allow_insecure_tls: false,
             is_testing_connection: false,
             connection_result: None,
             account_banner: None,
+            account_form_dirty: false,
 
+            has_initialized_rule_selection: false,
             editing_rule_id: None,
             editing_rule_priority: 10,
             rule_name: "New Rule".to_string(),
@@ -147,6 +171,15 @@ impl SettingsModalState {
             editing_label_color: LABEL_PALETTE[0].to_string(),
             folders_banner: None,
 
+            has_initialized_sig_selection: false,
+            editing_sig_id: None,
+            sig_name: String::new(),
+            sig_body: String::new(),
+            sig_is_default: false,
+            sig_include_on_new: true,
+            sig_include_on_reply: false,
+            sig_banner: None,
+
             pending_theme_is_dark: None,
             pending_lang_is_vi: None,
         }
@@ -158,10 +191,13 @@ impl SettingsModalState {
         self.account_banner = None;
         self.rules_banner = None;
         self.folders_banner = None;
+        self.sig_banner = None;
+        self.account_form_dirty = false;
     }
 
     pub fn close(&mut self) {
         self.is_open = false;
+        self.account_form_dirty = false;
     }
 
     pub fn open_new_rule_for_sender(&mut self, sender_email: &str) {
@@ -190,6 +226,9 @@ impl SettingsModalState {
     }
 
     pub fn on_account_settings_loaded(&mut self, settings: AccountSettings) {
+        if self.account_form_dirty {
+            return;
+        }
         self.account_id = settings.id;
         self.display_name = settings.display_name;
         self.email = settings.email;
@@ -204,7 +243,7 @@ impl SettingsModalState {
         self.pop3_tls = settings.pop3_tls;
         self.smtp_host = settings.smtp_host;
         self.smtp_port_str = if settings.smtp_port == 0 {
-            "465".to_string()
+            "587".to_string()
         } else {
             settings.smtp_port.to_string()
         };
@@ -213,6 +252,7 @@ impl SettingsModalState {
     }
 
     pub fn on_account_settings_saved(&mut self, settings: AccountSettings) {
+        self.account_form_dirty = false;
         self.on_account_settings_loaded(settings);
         self.account_banner = Some(StatusBanner::Info(
             "Account settings saved securely.".to_string(),
@@ -232,13 +272,67 @@ impl SettingsModalState {
             } else {
                 self.reset_rule_editor(rules);
             }
-        } else if self.rule_sender_list_text.is_empty() && !rules.is_empty() {
+        } else if !self.has_initialized_rule_selection && !rules.is_empty() {
+            self.has_initialized_rule_selection = true;
             let mut sorted: Vec<&MailRule> = rules.iter().collect();
             sorted.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.name.cmp(&b.name)));
             if let Some(first) = sorted.first() {
                 self.load_rule_into_editor(first);
             }
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn on_rule_saved(&mut self, rule: &MailRule) {
+        self.editing_rule_id = Some(rule.id.clone());
+        self.editing_rule_priority = rule.priority;
+        self.rules_banner = Some(StatusBanner::Info(format!(
+            "Saved rule '{}'",
+            rule.name
+        )));
+    }
+
+    #[allow(dead_code)]
+    pub fn on_signatures_loaded(&mut self, signatures: &[EmailSignature]) {
+        if let Some(editing_id) = self.editing_sig_id.clone() {
+            if let Some(updated) = signatures.iter().find(|s| s.id == editing_id) {
+                self.load_signature_into_editor(updated);
+            } else {
+                self.reset_signature_editor();
+            }
+        } else if !self.has_initialized_sig_selection && !signatures.is_empty() {
+            self.has_initialized_sig_selection = true;
+            if let Some(first) = signatures.first() {
+                self.load_signature_into_editor(first);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn on_signature_saved(&mut self, sig: &EmailSignature, lang: Lang) {
+        self.load_signature_into_editor(sig);
+        self.sig_banner = Some(StatusBanner::Info(i18n::signatures_saved_msg(
+            lang, &sig.name,
+        )));
+    }
+
+    fn load_signature_into_editor(&mut self, sig: &EmailSignature) {
+        self.editing_sig_id = Some(sig.id.clone());
+        self.sig_name = sig.name.clone();
+        self.sig_body = sig.body.clone();
+        self.sig_is_default = sig.is_default;
+        self.sig_include_on_new = sig.include_on_new;
+        self.sig_include_on_reply = sig.include_on_reply;
+    }
+
+    fn reset_signature_editor(&mut self) {
+        self.has_initialized_sig_selection = true;
+        self.editing_sig_id = None;
+        self.sig_name.clear();
+        self.sig_body.clear();
+        self.sig_is_default = false;
+        self.sig_include_on_new = true;
+        self.sig_include_on_reply = false;
     }
 
     pub fn on_rules_run_finished(&mut self, folder: &str, modified_count: usize) {
@@ -254,6 +348,7 @@ impl SettingsModalState {
             SettingsTab::Accounts => self.account_banner = Some(banner),
             SettingsTab::MailRules => self.rules_banner = Some(banner),
             SettingsTab::FoldersLabels => self.folders_banner = Some(banner),
+            SettingsTab::Signatures => self.sig_banner = Some(banner),
             SettingsTab::General => {}
         }
     }
@@ -441,6 +536,7 @@ pub struct SettingsRenderCtx<'a> {
     pub folders: &'a [Folder],
     pub labels: &'a [Label],
     pub rules: &'a [MailRule],
+    pub signatures: &'a [EmailSignature],
     pub worker: &'a WorkerHandle,
     pub data_dir_display: Option<&'a str>,
 }
@@ -457,16 +553,17 @@ pub fn render_settings_modal(
     ui: &mut Ui,
     state: &mut SettingsModalState,
     ctx: &SettingsRenderCtx<'_>,
-) {
+) -> SettingsModalAction {
     if !state.is_open {
-        return;
+        return SettingsModalAction::None;
     }
 
     if ui.key_pressed(Key::Escape) {
         state.close();
-        return;
+        return SettingsModalAction::None;
     }
 
+    let mut action = SettingsModalAction::None;
     let t = ctx.theme;
     let (win_w, win_h) = ui.window_size();
     let modal_w = (win_w - 48.0).clamp(680.0, 940.0);
@@ -507,11 +604,16 @@ pub fn render_settings_modal(
                     ui.key("settings_tab_accounts", |ui| render_accounts_tab(ui, state, ctx));
                 }
                 SettingsTab::MailRules => {
-                    ui.key("settings_tab_rules", |ui| render_rules_tab(ui, state, ctx));
+                    action = ui.key("settings_tab_rules", |ui| render_rules_tab(ui, state, ctx));
                 }
                 SettingsTab::FoldersLabels => {
                     ui.key("settings_tab_folders_labels", |ui| {
                         render_folders_labels_tab(ui, state, ctx)
+                    });
+                }
+                SettingsTab::Signatures => {
+                    action = ui.key("settings_tab_signatures", |ui| {
+                        render_signatures_tab(ui, state, ctx)
                     });
                 }
                 SettingsTab::General => {
@@ -520,6 +622,8 @@ pub fn render_settings_modal(
             });
         });
     });
+
+    action
 }
 
 fn render_left_nav(ui: &mut Ui, state: &mut SettingsModalState, ctx: &SettingsRenderCtx<'_>) {
@@ -574,6 +678,12 @@ fn render_left_nav(ui: &mut Ui, state: &mut SettingsModalState, ctx: &SettingsRe
                     } else {
                         "Folders & Labels"
                     },
+                ),
+                (
+                    SettingsTab::Signatures,
+                    None,
+                    IconName::Edit,
+                    i18n::settings_signatures_tab(if is_vi { Lang::Vi } else { Lang::En }),
                 ),
                 (
                     SettingsTab::General,
@@ -922,6 +1032,19 @@ fn render_tls_segmented_pills(
 fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &SettingsRenderCtx<'_>) {
     let t = ctx.theme;
     let is_vi = ctx.is_vi;
+    let prev_snapshot = (
+        state.display_name.clone(),
+        state.email.clone(),
+        state.username.clone(),
+        state.password.clone(),
+        state.pop3_host.clone(),
+        state.pop3_port_str.clone(),
+        state.pop3_tls,
+        state.smtp_host.clone(),
+        state.smtp_port_str.clone(),
+        state.smtp_tls,
+        state.allow_insecure_tls,
+    );
 
     // Top Header
     ui.container(
@@ -1199,6 +1322,7 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                             ui.text(if is_vi { "Cổng" } else { "Port" })
                                 .text_size(LABEL_SM)
                                 .text_color(t.on_surface_muted);
+                            let prev_pop3_port = state.pop3_port_str.clone();
                             ui.key("pop3_port", |ui| {
                                 render_control_input(
                                     ui,
@@ -1209,6 +1333,17 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                                     false,
                                 );
                             });
+                            if state.pop3_port_str != prev_pop3_port {
+                                match state.pop3_port_str.trim() {
+                                    "110" if state.pop3_tls == TlsMode::ImplicitTls => {
+                                        state.pop3_tls = TlsMode::StartTls;
+                                    }
+                                    "995" if state.pop3_tls == TlsMode::StartTls => {
+                                        state.pop3_tls = TlsMode::ImplicitTls;
+                                    }
+                                    _ => {}
+                                }
+                            }
                         });
 
                         ui.column().w(260.0).gap(XS).children(|ui| {
@@ -1220,7 +1355,19 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                                 (TlsMode::ImplicitTls, "POP3S"),
                                 (TlsMode::LegacyTls, "Legacy TLS"),
                             ];
+                            let prev_pop3_tls = state.pop3_tls;
                             render_tls_segmented_pills(ui, t, &mut state.pop3_tls, &pop3_options);
+                            if state.pop3_tls != prev_pop3_tls {
+                                match state.pop3_tls {
+                                    TlsMode::StartTls if state.pop3_port_str.trim() == "995" => {
+                                        state.pop3_port_str = "110".to_string();
+                                    }
+                                    TlsMode::ImplicitTls if state.pop3_port_str.trim() == "110" => {
+                                        state.pop3_port_str = "995".to_string();
+                                    }
+                                    _ => {}
+                                }
+                            }
                         });
                     });
                 });
@@ -1266,16 +1413,28 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                             ui.text(if is_vi { "Cổng" } else { "Port" })
                                 .text_size(LABEL_SM)
                                 .text_color(t.on_surface_muted);
+                            let prev_smtp_port = state.smtp_port_str.clone();
                             ui.key("smtp_port", |ui| {
                                 render_control_input(
                                     ui,
                                     t,
                                     &mut state.smtp_port_str,
-                                    "465",
+                                    "587",
                                     true,
                                     false,
                                 );
                             });
+                            if state.smtp_port_str != prev_smtp_port {
+                                match state.smtp_port_str.trim() {
+                                    "25" | "587" if state.smtp_tls == TlsMode::ImplicitTls => {
+                                        state.smtp_tls = TlsMode::StartTls;
+                                    }
+                                    "465" if state.smtp_tls == TlsMode::StartTls => {
+                                        state.smtp_tls = TlsMode::ImplicitTls;
+                                    }
+                                    _ => {}
+                                }
+                            }
                         });
 
                         ui.column().w(260.0).gap(XS).children(|ui| {
@@ -1287,7 +1446,24 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                                 (TlsMode::ImplicitTls, "SMTPS"),
                                 (TlsMode::LegacyTls, "Legacy TLS"),
                             ];
+                            let prev_smtp_tls = state.smtp_tls;
                             render_tls_segmented_pills(ui, t, &mut state.smtp_tls, &smtp_options);
+                            if state.smtp_tls != prev_smtp_tls {
+                                match state.smtp_tls {
+                                    TlsMode::StartTls if state.smtp_port_str.trim() == "465" => {
+                                        state.smtp_port_str = "587".to_string();
+                                    }
+                                    TlsMode::ImplicitTls
+                                        if matches!(
+                                            state.smtp_port_str.trim(),
+                                            "25" | "587"
+                                        ) =>
+                                    {
+                                        state.smtp_port_str = "465".to_string();
+                                    }
+                                    _ => {}
+                                }
+                            }
                         });
                     });
                 });
@@ -1423,6 +1599,23 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                     }
                 });
         });
+
+    let curr_snapshot = (
+        state.display_name.clone(),
+        state.email.clone(),
+        state.username.clone(),
+        state.password.clone(),
+        state.pop3_host.clone(),
+        state.pop3_port_str.clone(),
+        state.pop3_tls,
+        state.smtp_host.clone(),
+        state.smtp_port_str.clone(),
+        state.smtp_tls,
+        state.allow_insecure_tls,
+    );
+    if curr_snapshot != prev_snapshot {
+        state.account_form_dirty = true;
+    }
 }
 
 fn render_connection_test_banner(ui: &mut Ui, t: &Theme, res: &ConnectionTestResult) {
@@ -1477,7 +1670,11 @@ fn render_protocol_status_line(ui: &mut Ui, t: &Theme, proto: &str, ok: bool, ms
     });
 }
 
-fn render_rules_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &SettingsRenderCtx<'_>) {
+fn render_rules_tab(
+    ui: &mut Ui,
+    state: &mut SettingsModalState,
+    ctx: &SettingsRenderCtx<'_>,
+) -> SettingsModalAction {
     let t = ctx.theme;
     let is_vi = ctx.is_vi;
 
@@ -1551,8 +1748,9 @@ fn render_rules_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &SettingsR
     }
 
     // 2-Column Split: Left Rules List (264px) + Right Rule Editor
+    let mut action = SettingsModalAction::None;
     ui.row().w_fill().h_fill().children(|ui| {
-        render_rules_list_column(ui, state, ctx);
+        action = render_rules_list_column(ui, state, ctx);
         ui.container(
             Style::column()
                 .w(1.0)
@@ -1561,15 +1759,17 @@ fn render_rules_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &SettingsR
         );
         render_rule_editor_column(ui, state, ctx);
     });
+    action
 }
 
 fn render_rules_list_column(
     ui: &mut Ui,
     state: &mut SettingsModalState,
     ctx: &SettingsRenderCtx<'_>,
-) {
+) -> SettingsModalAction {
     let t = ctx.theme;
     let is_vi = ctx.is_vi;
+    let mut action = SettingsModalAction::None;
 
     let mut sorted_rules: Vec<MailRule> = ctx.rules.to_vec();
     sorted_rules.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.name.cmp(&b.name)));
@@ -1778,9 +1978,17 @@ fn render_rules_list_column(
                                 updated.enabled = !updated.enabled;
                                 ctx.worker.send(AppCommand::SaveRule(updated));
                             } else if move_up && idx > 0 {
-                                swap_rule_priorities(&sorted_rules, idx, idx - 1, ctx.worker);
+                                action = SettingsModalAction::ReorderRules(reordered_rule_ids(
+                                    &sorted_rules,
+                                    idx,
+                                    idx - 1,
+                                ));
                             } else if move_down && idx + 1 < sorted_rules.len() {
-                                swap_rule_priorities(&sorted_rules, idx, idx + 1, ctx.worker);
+                                action = SettingsModalAction::ReorderRules(reordered_rule_ids(
+                                    &sorted_rules,
+                                    idx,
+                                    idx + 1,
+                                ));
                             } else if row_resp.clicked() {
                                 state.load_rule_into_editor(rule);
                                 state.rules_banner = None;
@@ -1789,22 +1997,14 @@ fn render_rules_list_column(
                     });
                 });
         });
+
+    action
 }
 
-fn swap_rule_priorities(
-    sorted_rules: &[MailRule],
-    idx_a: usize,
-    idx_b: usize,
-    worker: &WorkerHandle,
-) {
-    let mut a = sorted_rules[idx_a].clone();
-    let mut b = sorted_rules[idx_b].clone();
-    let pa = (idx_a as i32 + 1) * 10;
-    let pb = (idx_b as i32 + 1) * 10;
-    a.priority = pb;
-    b.priority = pa;
-    worker.send(AppCommand::SaveRule(a));
-    worker.send(AppCommand::SaveRule(b));
+fn reordered_rule_ids(sorted_rules: &[MailRule], idx_a: usize, idx_b: usize) -> Vec<String> {
+    let mut ids: Vec<String> = sorted_rules.iter().map(|r| r.id.clone()).collect();
+    ids.swap(idx_a, idx_b);
+    ids
 }
 
 fn format_rule_summary(rule: &MailRule, folders: &[Folder], labels: &[Label], is_vi: bool) -> String {
@@ -2338,10 +2538,7 @@ fn render_rule_editor_column(
                             match state.build_rule_from_editor(ctx.rules) {
                                 Ok(rule) => {
                                     state.editing_rule_id = Some(rule.id.clone());
-                                    state.rules_banner = Some(StatusBanner::Info(format!(
-                                        "Saved rule '{}'",
-                                        rule.name
-                                    )));
+                                    state.rules_banner = None;
                                     ctx.worker.send(AppCommand::SaveRule(rule));
                                 }
                                 Err(msg) => {
@@ -3034,6 +3231,350 @@ fn render_folders_labels_tab(
         });
 }
 
+fn render_signatures_tab(
+    ui: &mut Ui,
+    state: &mut SettingsModalState,
+    ctx: &SettingsRenderCtx<'_>,
+) -> SettingsModalAction {
+    let t = ctx.theme;
+    let is_vi = ctx.is_vi;
+    let lang = if is_vi { Lang::Vi } else { Lang::En };
+    let mut action = SettingsModalAction::None;
+
+    // Header
+    ui.container(
+        Style::row()
+            .w_fill()
+            .px(XL)
+            .py(MD)
+            .items_center()
+            .justify_between()
+            .gap(MD),
+    )
+    .children(|ui| {
+        ui.column().gap(2.0).children(|ui| {
+            ui.text(i18n::settings_signatures_tab(lang))
+                .text_size(HEADLINE_LG)
+                .font_semibold()
+                .text_color(t.on_surface);
+
+            ui.text(i18n::signatures_header_subtitle(lang))
+                .text_size(BODY_SM)
+                .text_color(t.on_surface_muted);
+        });
+
+        ui.row().items_center().gap(SM).children(|ui| {
+            if render_indigo_cta_button(
+                ui,
+                t,
+                i18n::signatures_new_btn(lang),
+                Some(IconName::Plus),
+            ) {
+                state.reset_signature_editor();
+                state.sig_banner = None;
+            }
+
+            render_close_button(ui, state, t, is_vi);
+        });
+    });
+
+    ui.container(
+        Style::column()
+            .w_fill()
+            .h(1.0)
+            .bg(t.glass_border_subtle),
+    );
+
+    if let Some(banner) = &state.sig_banner {
+        ui.container(Style::column().w_fill().px(LG).pt(SM))
+            .children(|ui| {
+                render_status_banner(ui, t, banner);
+            });
+    }
+
+    // 2-Column Split: Left Signatures List (264px) + Right Signature Editor
+    ui.row().w_fill().h_fill().children(|ui| {
+        // Left list
+        ui.container(Style::column().w(264.0).h_fill().bg(t.modal_sidebar))
+            .children(|ui| {
+                ui.scroll()
+                    .w_fill()
+                    .h_fill()
+                    .scrollbar(Scrollbar::Hover)
+                    .children(|ui| {
+                        if ctx.signatures.is_empty() {
+                            ui.column().w_fill().p(LG).gap(XS).children(|ui| {
+                                ui.text(i18n::signatures_empty_list(lang))
+                                    .text_size(BODY_SM)
+                                    .text_color(t.on_surface_muted);
+                            });
+                        } else {
+                            ui.column().w_fill().p(SM).gap(XS).children(|ui| {
+                                for sig in ctx.signatures {
+                                    let selected = state.editing_sig_id.as_deref()
+                                        == Some(sig.id.as_str());
+                                    let ((), row_resp) = ui
+                                        .container(
+                                            Style::column()
+                                                .w_fill()
+                                                .when(selected, |s| {
+                                                    s.bg(t.card_selected_bg).border(
+                                                        1.0,
+                                                        t.card_selected_border,
+                                                    )
+                                                })
+                                                .rounded(RADIUS_LG)
+                                                .p(SM)
+                                                .gap(XS),
+                                        )
+                                        .hover(|s| {
+                                            if selected {
+                                                s.bg(t.card_selected_bg)
+                                            } else {
+                                                s.bg(t.nav_hover_bg)
+                                            }
+                                        })
+                                        .children_with_response(|ui| {
+                                            ui.row()
+                                                .w_fill()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(XS)
+                                                .children(|ui| {
+                                                    ui.text(&sig.name)
+                                                        .text_size(LABEL_MD)
+                                                        .font_semibold()
+                                                        .text_color(t.on_surface)
+                                                        .truncate();
+                                                    if sig.is_default {
+                                                        ui.container(
+                                                            Style::row()
+                                                                .bg(t.primary_tint)
+                                                                .rounded(RADIUS_FULL)
+                                                                .px(6.0)
+                                                                .py(1.0),
+                                                        )
+                                                        .children(|ui| {
+                                                            ui.text(i18n::signatures_default_badge(
+                                                                lang,
+                                                            ))
+                                                            .text_size(10.0)
+                                                            .font_semibold()
+                                                            .text_color(t.on_primary_tint);
+                                                        });
+                                                    }
+                                                });
+
+                                            ui.row().items_center().gap(XS).children(|ui| {
+                                                if sig.include_on_new {
+                                                    ui.container(
+                                                        Style::row()
+                                                            .bg(t.glass_pill)
+                                                            .border(1.0, t.glass_border_subtle)
+                                                            .rounded(RADIUS_SM)
+                                                            .px(5.0)
+                                                            .py(1.0),
+                                                    )
+                                                    .children(|ui| {
+                                                        ui.text(i18n::signatures_new_badge(lang))
+                                                            .text_size(10.0)
+                                                            .text_color(t.on_surface_muted);
+                                                    });
+                                                }
+                                                if sig.include_on_reply {
+                                                    ui.container(
+                                                        Style::row()
+                                                            .bg(t.glass_pill)
+                                                            .border(1.0, t.glass_border_subtle)
+                                                            .rounded(RADIUS_SM)
+                                                            .px(5.0)
+                                                            .py(1.0),
+                                                    )
+                                                    .children(|ui| {
+                                                        ui.text(i18n::signatures_reply_badge(
+                                                            lang,
+                                                        ))
+                                                        .text_size(10.0)
+                                                        .text_color(t.on_surface_muted);
+                                                    });
+                                                }
+                                            });
+                                        });
+                                    if row_resp.clicked() {
+                                        state.load_signature_into_editor(sig);
+                                        state.sig_banner = None;
+                                    }
+                                }
+                            });
+                        }
+                    });
+            });
+
+        ui.container(
+            Style::column()
+                .w(1.0)
+                .h_fill()
+                .bg(t.glass_border_subtle),
+        );
+
+        // Right editor
+        ui.scroll()
+            .w_fill()
+            .h_fill()
+            .scrollbar(Scrollbar::Hover)
+            .children(|ui| {
+                ui.column().w_fill().p(LG).gap(MD).children(|ui| {
+                    ui.container(
+                        Style::column()
+                            .w_fill()
+                            .bg(t.modal_card_bg)
+                            .border(1.0, t.glass_border_subtle)
+                            .rounded(RADIUS_LG)
+                            .p(14.0)
+                            .gap(MD),
+                    )
+                    .children(|ui| {
+                        ui.column().w_fill().gap(XS).children(|ui| {
+                            ui.text(i18n::signatures_name_label(lang))
+                                .text_size(LABEL_SM)
+                                .text_color(t.on_surface_muted);
+                            ui.key("sig_name", |ui| {
+                                render_control_input(
+                                    ui,
+                                    t,
+                                    &mut state.sig_name,
+                                    i18n::signatures_name_placeholder(lang),
+                                    false,
+                                    false,
+                                );
+                            });
+                        });
+
+                        ui.checkbox(
+                            &mut state.sig_is_default,
+                            i18n::signatures_set_default(lang),
+                        );
+                        ui.checkbox(
+                            &mut state.sig_include_on_new,
+                            i18n::signatures_include_new(lang),
+                        );
+                        ui.checkbox(
+                            &mut state.sig_include_on_reply,
+                            i18n::signatures_include_reply(lang),
+                        );
+
+                        ui.column().w_fill().gap(XS).children(|ui| {
+                            ui.text(i18n::signatures_body_label(lang))
+                                .text_size(LABEL_SM)
+                                .text_color(t.on_surface_muted);
+                            ui.container(
+                                Style::column()
+                                    .w_fill()
+                                    .bg(t.glass_pill)
+                                    .border(1.0, t.glass_border_subtle)
+                                    .rounded(RADIUS_MD)
+                                    .p(SM),
+                            )
+                            .children(|ui| {
+                                ui.key("sig_body", |ui| {
+                                    ui.textarea(&mut state.sig_body)
+                                        .unframed()
+                                        .multiline(5)
+                                        .max_rows(10)
+                                        .w_fill()
+                                        .placeholder(i18n::signatures_body_placeholder(lang));
+                                });
+                            });
+                        });
+                    });
+
+                    // Live Preview card
+                    ui.container(
+                        Style::column()
+                            .w_fill()
+                            .bg(t.modal_card_bg)
+                            .border(1.0, t.glass_border_subtle)
+                            .rounded(RADIUS_LG)
+                            .p(14.0)
+                            .gap(XS),
+                    )
+                    .children(|ui| {
+                        ui.text(i18n::signatures_preview_label(lang))
+                            .text_size(LABEL_SM)
+                            .font_semibold()
+                            .text_color(t.on_surface_muted);
+                        let preview_text = if state.sig_body.trim().is_empty() {
+                            "-- ".to_string()
+                        } else {
+                            format!("-- \n{}", state.sig_body.trim_end())
+                        };
+                        ui.text(preview_text)
+                            .text_size(BODY_SM)
+                            .mono()
+                            .text_color(t.on_surface);
+                    });
+
+                    // Bottom action buttons
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(SM)
+                        .children(|ui| {
+                            if let Some(ref id) = state.editing_sig_id {
+                                let del_id = id.clone();
+                                if render_glass_pill_button(
+                                    ui,
+                                    t,
+                                    i18n::signatures_delete_btn(lang),
+                                    Some(IconName::Trash),
+                                    false,
+                                ) {
+                                    action = SettingsModalAction::DeleteSignature(del_id);
+                                    state.reset_signature_editor();
+                                }
+                            } else {
+                                ui.container(Style::row().w(1.0));
+                            }
+
+                            if render_indigo_cta_button(
+                                ui,
+                                t,
+                                i18n::signatures_save_btn(lang),
+                                Some(IconName::Check),
+                            ) {
+                                let name = state.sig_name.trim().to_string();
+                                if name.is_empty() {
+                                    state.sig_banner = Some(StatusBanner::Error(
+                                        i18n::signatures_name_required_err(lang).to_string(),
+                                    ));
+                                } else {
+                                    let sig = EmailSignature {
+                                        id: state
+                                            .editing_sig_id
+                                            .clone()
+                                            .unwrap_or_else(new_id),
+                                        account_id: state.account_id.clone(),
+                                        name,
+                                        body: state.sig_body.clone(),
+                                        is_default: state.sig_is_default,
+                                        include_on_new: state.sig_include_on_new,
+                                        include_on_reply: state.sig_include_on_reply,
+                                        updated_at: 0,
+                                    };
+                                    state.editing_sig_id = Some(sig.id.clone());
+                                    state.sig_banner = None;
+                                    action = SettingsModalAction::SaveSignature(sig);
+                                }
+                            }
+                        });
+                });
+            });
+    });
+
+    action
+}
+
 fn render_general_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &SettingsRenderCtx<'_>) {
     let t = ctx.theme;
     let is_vi = ctx.is_vi;
@@ -3574,5 +4115,40 @@ mod tests {
         assert_eq!(valid.email, "user@example.com");
         assert_eq!(valid.pop3_port, 995);
         assert_eq!(valid.smtp_port, 465);
+    }
+
+    #[test]
+    fn default_smtp_port_is_587_starttls_and_dirty_flag_protects_account_edits() {
+        let mut state = SettingsModalState::new();
+        assert_eq!(state.smtp_port_str, "587");
+        assert_eq!(state.smtp_tls, TlsMode::StartTls);
+
+        state.account_form_dirty = true;
+        state.email = "edited@company.com".to_string();
+        state.on_account_settings_loaded(AccountSettings {
+            email: "old@company.com".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(state.email, "edited@company.com");
+    }
+
+    #[test]
+    fn on_rules_loaded_does_not_clobber_unsaved_new_rule_after_init() {
+        let rule = MailRule {
+            id: "r1".to_string(),
+            name: "Existing".to_string(),
+            priority: 10,
+            ..Default::default()
+        };
+        let mut state = SettingsModalState::new();
+        state.on_rules_loaded(std::slice::from_ref(&rule));
+        assert_eq!(state.editing_rule_id.as_deref(), Some("r1"));
+
+        state.reset_rule_editor(std::slice::from_ref(&rule));
+        state.rule_name = "Subject Only".to_string();
+        state.rule_subject_contains = "Invoice".to_string();
+        state.on_rules_loaded(std::slice::from_ref(&rule));
+        assert!(state.editing_rule_id.is_none());
+        assert_eq!(state.rule_name, "Subject Only");
     }
 }

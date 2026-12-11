@@ -1,4 +1,6 @@
 mod compose_modal;
+mod contacts_modal;
+mod i18n;
 mod icons;
 mod settings_modal;
 mod theme;
