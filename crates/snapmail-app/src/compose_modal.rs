@@ -287,9 +287,28 @@ impl ComposeModalState {
             return false;
         }
         chips.pop();
-        let target = focus_target_for_recipient(field);
-        self.pending_caret_end = Some(target);
+        self.restore_recipient_focus_and_caret(field);
         true
+    }
+
+    pub fn remove_chip_at(&mut self, field: RecipientField, idx: usize) -> bool {
+        let (chips, _) = self.chips_and_live_mut(field);
+        if idx >= chips.len() {
+            return false;
+        }
+        chips.remove(idx);
+        self.restore_recipient_focus_and_caret(field);
+        true
+    }
+
+    fn restore_recipient_focus_and_caret(&mut self, field: RecipientField) {
+        let target = focus_target_for_recipient(field);
+        self.vim_mode = ComposeVimMode::Insert;
+        self.active_recipient_field = field;
+        self.normal_selected_field = target;
+        self.pending_focus = Some(target);
+        self.pending_caret_end = Some(target);
+        self.pending_blur = false;
     }
 
     pub fn recommended_initial_focus(&self) -> ComposeFocusTarget {
@@ -2398,7 +2417,13 @@ fn render_recipient_chips_and_input(
     allow_enter_commit: bool,
 ) {
     let target = focus_target_for_recipient(field);
+    let field_tag = match field {
+        RecipientField::To => "to",
+        RecipientField::Cc => "cc",
+        RecipientField::Bcc => "bcc",
+    };
     let mut remove_idx: Option<usize> = None;
+    let mut input_resp: Option<cpui::Response> = None;
 
     ui.row()
         .w_fill()
@@ -2414,36 +2439,38 @@ fn render_recipient_chips_and_input(
             };
             for (idx, chip) in chips.iter().enumerate() {
                 let label = chip_display_label(chip);
-                let ((), chip_resp) = ui
-                    .container(
-                        Style::row()
-                            .h(24.0)
-                            .bg(t.primary_tint)
-                            .border(1.0, t.card_selected_border)
-                            .rounded(RADIUS_FULL)
-                            .pl(8.0)
-                            .pr(4.0)
-                            .gap(4.0)
-                            .items_center(),
-                    )
-                    .children_with_response(|ui| {
-                        ui.text(label)
-                            .text_size(11.0)
-                            .font_medium()
-                            .text_color(t.on_primary_tint);
-                        if ui
-                            .button("")
-                            .icon(IconName::Close)
-                            .icon_only()
-                            .tooltip(i18n::compose_remove_chip_tip(lang))
-                            .ghost()
-                            .small()
-                            .clicked()
-                        {
-                            remove_idx = Some(idx);
-                        }
-                    });
-                ui.tooltip(&chip_resp, chip.as_str());
+                ui.key(("compose_chip", field_tag, chip.as_str()), |ui| {
+                    let ((), chip_resp) = ui
+                        .container(
+                            Style::row()
+                                .h(24.0)
+                                .bg(t.primary_tint)
+                                .border(1.0, t.card_selected_border)
+                                .rounded(RADIUS_FULL)
+                                .pl(8.0)
+                                .pr(4.0)
+                                .gap(4.0)
+                                .items_center(),
+                        )
+                        .children_with_response(|ui| {
+                            ui.text(label)
+                                .text_size(11.0)
+                                .font_medium()
+                                .text_color(t.on_primary_tint);
+                            if ui
+                                .button("")
+                                .icon(IconName::Close)
+                                .icon_only()
+                                .tooltip(i18n::compose_remove_chip_tip(lang))
+                                .ghost()
+                                .small()
+                                .clicked()
+                            {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                    ui.tooltip(&chip_resp, chip.as_str());
+                });
             }
 
             let placeholder = match field {
@@ -2452,7 +2479,7 @@ fn render_recipient_chips_and_input(
                 RecipientField::Bcc if state.bcc_chips.is_empty() => i18n::compose_to_placeholder(lang),
                 _ => "",
             };
-            let (prev_val, resp) = {
+            let (prev_val, resp) = ui.key(("compose_recipient_input", field_tag), |ui| {
                 let live = match field {
                     RecipientField::To => &mut state.to_addrs,
                     RecipientField::Cc => &mut state.cc_addrs,
@@ -2469,7 +2496,7 @@ fn render_recipient_chips_and_input(
                             .response()
                     });
                 (prev, resp)
-            };
+            });
 
             let live_len = match field {
                 RecipientField::To => state.to_addrs.len(),
@@ -2519,20 +2546,32 @@ fn render_recipient_chips_and_input(
                     RecipientField::Bcc => !state.bcc_chips.is_empty(),
                 };
                 if is_live_empty && has_chips && ui.take_key(Key::Backspace) {
-                    state.pop_last_chip(field);
+                    if state.pop_last_chip(field) {
+                        ui.focus(&resp);
+                        ui.select_text(&resp, live_len..live_len);
+                    }
                 } else if ui.take_key(Key::Enter) {
-                    state.commit_live_recipient(field);
+                    if state.commit_live_recipient(field) {
+                        ui.focus(&resp);
+                        ui.select_text(&resp, 0..0);
+                    }
                 }
             }
+            input_resp = Some(resp);
         });
 
     if let Some(idx) = remove_idx {
-        let (chips, _) = state.chips_and_live_mut(field);
-        if idx < chips.len() {
-            chips.remove(idx);
+        if state.remove_chip_at(field, idx) {
+            if let Some(ref resp) = input_resp {
+                let live_len = match field {
+                    RecipientField::To => state.to_addrs.len(),
+                    RecipientField::Cc => state.cc_addrs.len(),
+                    RecipientField::Bcc => state.bcc_addrs.len(),
+                };
+                ui.focus(resp);
+                ui.select_text(resp, live_len..live_len);
+            }
         }
-        state.pending_focus = Some(target);
-        state.pending_caret_end = Some(target);
     }
 }
 
@@ -2953,5 +2992,34 @@ mod tests {
         state.to_addrs = "x".into();
         assert!(!state.pop_last_chip(RecipientField::To));
         assert_eq!(state.to_chips, vec!["a@b.com"]);
+    }
+
+    #[test]
+    fn removing_chip_restores_focus_caret_and_insert_mode() {
+        let mut state = ComposeModalState::new("acc1".into());
+        state.to_chips = vec![
+            "Alice <alice@example.com>".into(),
+            "Bob <bob@example.com>".into(),
+        ];
+        state.pending_focus = None;
+        state.pending_caret_end = None;
+        state.vim_mode = ComposeVimMode::Normal;
+
+        // Removing via × click (`remove_chip_at`) restores Insert + focus + caret
+        assert!(state.remove_chip_at(RecipientField::To, 0));
+        assert_eq!(state.to_chips, vec!["Bob <bob@example.com>"]);
+        assert_eq!(state.vim_mode, ComposeVimMode::Insert);
+        assert_eq!(state.pending_focus, Some(ComposeFocusTarget::To));
+        assert_eq!(state.pending_caret_end, Some(ComposeFocusTarget::To));
+
+        // Reset and remove via Backspace (`pop_last_chip`)
+        state.pending_focus = None;
+        state.pending_caret_end = None;
+        state.vim_mode = ComposeVimMode::Normal;
+        assert!(state.pop_last_chip(RecipientField::To));
+        assert!(state.to_chips.is_empty());
+        assert_eq!(state.vim_mode, ComposeVimMode::Insert);
+        assert_eq!(state.pending_focus, Some(ComposeFocusTarget::To));
+        assert_eq!(state.pending_caret_end, Some(ComposeFocusTarget::To));
     }
 }
