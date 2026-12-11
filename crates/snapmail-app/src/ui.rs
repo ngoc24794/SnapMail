@@ -266,6 +266,7 @@ pub struct SnapMailApp {
     settings_modal: SettingsModalState,
     brand_logo: Option<Bitmap>,
     icons: SoftIcons,
+    close_hovered: bool,
 }
 
 impl SnapMailApp {
@@ -356,6 +357,7 @@ impl SnapMailApp {
             settings_modal: SettingsModalState::new(),
             brand_logo: load_brand_logo(),
             icons: SoftIcons::load(),
+            close_hovered: false,
         }
     }
 
@@ -1056,7 +1058,8 @@ impl SnapMailApp {
                 .w_fill()
                 .h(TITLEBAR_HEIGHT)
                 .bg(t.glass_titlebar)
-                .px(LG)
+                .pl(LG)
+                .pr(0.0)
                 .items_center()
                 .justify_between()
                 .gap(MD),
@@ -1337,23 +1340,29 @@ impl SnapMailApp {
                 }
 
                 // Hairline divider before Windows 11-style caption controls
-                ui.container(Style::column().w(1.0).h(16.0).bg(t.glass_border_subtle));
+                ui.container(
+                    Style::column()
+                        .w(1.0)
+                        .h(16.0)
+                        .mr(4.0)
+                        .bg(t.glass_border_subtle),
+                );
 
-                // Windows-style Window Controls (Minimize, Maximize/Restore, Close)
-                ui.row().items_center().gap(2.0).children(|ui| {
+                // Windows 11-style flush full-height Window Controls (Minimize, Maximize/Restore, Close)
+                ui.row().items_center().gap(0.0).children(|ui| {
                     let ((), min_resp) = ui
                         .container(
                             Style::row()
-                                .w(36.0)
-                                .h(30.0)
-                                .rounded(8.0)
+                                .w(46.0)
+                                .h(TITLEBAR_HEIGHT)
+                                .rounded(0.0)
                                 .items_center()
                                 .justify_center(),
                         )
                         .hover(|s| s.bg(t.nav_hover_bg))
                         .children_with_response(|ui| {
                             ui.icon(IconName::Minus)
-                                .size(14)
+                                .size(12)
                                 .text_color(t.on_surface_muted);
                         });
                     if min_resp.clicked() {
@@ -1369,37 +1378,43 @@ impl SnapMailApp {
                     let ((), max_resp) = ui
                         .container(
                             Style::row()
-                                .w(36.0)
-                                .h(30.0)
-                                .rounded(8.0)
+                                .w(46.0)
+                                .h(TITLEBAR_HEIGHT)
+                                .rounded(0.0)
                                 .items_center()
                                 .justify_center(),
                         )
                         .hover(|s| s.bg(t.nav_hover_bg))
                         .children_with_response(|ui| {
                             ui.icon(max_icon)
-                                .size(14)
+                                .size(12)
                                 .text_color(t.on_surface_muted);
                         });
                     if max_resp.clicked() {
                         ui.set_window_maximized(!is_max);
                     }
 
+                    let close_icon_color = if self.close_hovered {
+                        Color::hex(0xFFFFFF)
+                    } else {
+                        t.on_surface_muted
+                    };
                     let ((), close_resp) = ui
                         .container(
                             Style::row()
-                                .w(36.0)
-                                .h(30.0)
-                                .rounded(8.0)
+                                .w(46.0)
+                                .h(TITLEBAR_HEIGHT)
+                                .rounded(0.0)
                                 .items_center()
                                 .justify_center(),
                         )
                         .hover(|s| s.bg(Color::hex(0xE81123)))
                         .children_with_response(|ui| {
                             ui.icon(IconName::Close)
-                                .size(14)
-                                .text_color(t.on_surface_muted);
+                                .size(12)
+                                .text_color(close_icon_color);
                         });
+                    self.close_hovered = close_resp.hovered();
                     if close_resp.clicked() {
                         ui.request_close();
                     }
