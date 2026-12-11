@@ -670,11 +670,11 @@ pub fn render_compose_modal(
                     let ((), attach_resp) = ui
                         .container(
                             Style::row()
+                                .h(34.0)
                                 .bg(t.glass_pill)
                                 .border(1.0, t.glass_border)
                                 .rounded(RADIUS_LG)
                                 .px(MD)
-                                .py(7.0)
                                 .gap(6.0)
                                 .items_center(),
                         )
@@ -714,9 +714,9 @@ pub fn render_compose_modal(
                         let ((), discard_resp) = ui
                             .container(
                                 Style::row()
+                                    .h(34.0)
                                     .rounded(RADIUS_LG)
                                     .px(MD)
-                                    .py(7.0)
                                     .gap(5.0)
                                     .items_center(),
                             )
@@ -736,11 +736,11 @@ pub fn render_compose_modal(
                         let ((), draft_resp) = ui
                             .container(
                                 Style::row()
+                                    .h(34.0)
                                     .bg(t.glass_pill)
                                     .border(1.0, t.glass_border)
                                     .rounded(RADIUS_LG)
                                     .px(MD)
-                                    .py(7.0)
                                     .items_center(),
                             )
                             .children_with_response(|ui| {
@@ -761,10 +761,10 @@ pub fn render_compose_modal(
                         let ((), send_resp) = ui
                             .container(
                                 Style::row()
+                                    .h(34.0)
                                     .bg(send_bg)
                                     .rounded(RADIUS_LG)
                                     .px(14.0)
-                                    .py(7.0)
                                     .gap(8.0)
                                     .items_center(),
                             )

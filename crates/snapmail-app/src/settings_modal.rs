@@ -16,6 +16,9 @@ use crate::worker::WorkerHandle;
 
 static SOFT_ICONS: OnceLock<SoftIcons> = OnceLock::new();
 
+const CONTROL_H: f32 = 34.0;
+const ROW_H: f32 = 40.0;
+
 fn soft_icons() -> &'static SoftIcons {
     SOFT_ICONS.get_or_init(SoftIcons::load)
 }
@@ -722,22 +725,69 @@ fn render_glass_pill_button(
     !disabled && resp.clicked()
 }
 
+fn render_control_input(
+    ui: &mut Ui,
+    t: &Theme,
+    value: &mut String,
+    placeholder: &str,
+    mono: bool,
+    is_password: bool,
+) {
+    ui.container(
+        Style::row()
+            .w_fill()
+            .h(CONTROL_H)
+            .bg(t.glass_search)
+            .border(1.0, t.glass_border_subtle)
+            .rounded(RADIUS_MD)
+            .px(10.0)
+            .items_center(),
+    )
+    .children(|ui| {
+        let mut inp = ui
+            .text_input(value)
+            .unframed()
+            .small()
+            .w_fill()
+            .placeholder(placeholder);
+        if mono {
+            inp = inp.mono();
+        }
+        if is_password {
+            let _ = inp.password();
+        }
+    });
+}
+
 fn render_indigo_cta_button(
     ui: &mut Ui,
     t: &Theme,
     label: &str,
     icon: Option<IconName>,
 ) -> bool {
+    render_indigo_cta_button_w(ui, t, label, icon, None)
+}
+
+fn render_indigo_cta_button_w(
+    ui: &mut Ui,
+    t: &Theme,
+    label: &str,
+    icon: Option<IconName>,
+    fixed_w: Option<f32>,
+) -> bool {
+    let mut style = Style::row()
+        .h(CONTROL_H)
+        .bg(t.compose_btn_bg)
+        .rounded(RADIUS_LG)
+        .px(MD)
+        .gap(XS)
+        .items_center()
+        .justify_center();
+    if let Some(w) = fixed_w {
+        style = style.w(w);
+    }
     let ((), resp) = ui
-        .container(
-            Style::row()
-                .h(34.0)
-                .bg(t.compose_btn_bg)
-                .rounded(RADIUS_LG)
-                .px(MD)
-                .gap(XS)
-                .items_center(),
-        )
+        .container(style)
         .hover(|s| s.bg(t.compose_btn_hover))
         .children_with_response(|ui| {
             if let Some(ic) = icon {
@@ -806,11 +856,13 @@ fn render_tls_segmented_pills(
     ui.container(
         Style::row()
             .w_fill()
+            .h(CONTROL_H)
             .bg(t.modal_sidebar)
             .border(1.0, t.glass_border_subtle)
             .rounded(RADIUS_MD)
-            .p(2.0)
-            .gap(2.0),
+            .p(3.0)
+            .gap(2.0)
+            .items_center(),
     )
     .children(|ui| {
         for &(mode, label) in options {
@@ -824,7 +876,7 @@ fn render_tls_segmented_pills(
                 .container(
                     Style::row()
                         .w_fill()
-                        .h(26.0)
+                        .h(28.0)
                         .when(active, |s| {
                             s.bg(t.nav_active_bg)
                                 .border(1.0, t.nav_active_border)
@@ -965,10 +1017,14 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                                 .text_size(LABEL_SM)
                                 .text_color(t.on_surface_muted);
                             ui.key("acc_display_name", |ui| {
-                                ui.text_input(&mut state.display_name)
-                                    .small()
-                                    .w_fill()
-                                    .placeholder("Ngoc Nguyen");
+                                render_control_input(
+                                    ui,
+                                    t,
+                                    &mut state.display_name,
+                                    "Ngoc Nguyen",
+                                    false,
+                                    false,
+                                );
                             });
                         });
 
@@ -981,11 +1037,14 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                             .text_size(LABEL_SM)
                             .text_color(t.on_surface_muted);
                             ui.key("acc_email", |ui| {
-                                ui.text_input(&mut state.email)
-                                    .small()
-                                    .mono()
-                                    .w_fill()
-                                    .placeholder("name@company.com");
+                                render_control_input(
+                                    ui,
+                                    t,
+                                    &mut state.email,
+                                    "name@company.com",
+                                    true,
+                                    false,
+                                );
                             });
                         });
                     });
@@ -1000,11 +1059,14 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                             .text_size(LABEL_SM)
                             .text_color(t.on_surface_muted);
                             ui.key("acc_username", |ui| {
-                                ui.text_input(&mut state.username)
-                                    .small()
-                                    .mono()
-                                    .w_fill()
-                                    .placeholder("name@company.com");
+                                render_control_input(
+                                    ui,
+                                    t,
+                                    &mut state.username,
+                                    "name@company.com",
+                                    true,
+                                    false,
+                                );
                             });
                         });
 
@@ -1015,19 +1077,18 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
 
                             ui.row().w_fill().items_center().gap(XS).children(|ui| {
                                 ui.key("acc_password", |ui| {
-                                    let input = ui
-                                        .text_input(&mut state.password)
-                                        .small()
-                                        .mono()
-                                        .w_fill()
-                                        .placeholder(if is_vi {
+                                    render_control_input(
+                                        ui,
+                                        t,
+                                        &mut state.password,
+                                        if is_vi {
                                             "Để trống để giữ nguyên"
                                         } else {
                                             "Leave blank to keep existing"
-                                        });
-                                    if !state.show_password {
-                                        input.password();
-                                    }
+                                        },
+                                        true,
+                                        !state.show_password,
+                                    );
                                 });
 
                                 let eye_icon = if state.show_password {
@@ -1035,22 +1096,23 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                                 } else {
                                     IconName::Eye
                                 };
-                                let eye_tip = if state.show_password {
-                                    if is_vi { "Ẩn mật khẩu" } else { "Hide password" }
-                                } else if is_vi {
-                                    "Hiện mật khẩu"
-                                } else {
-                                    "Show password"
-                                };
-                                if ui
-                                    .button("")
-                                    .icon(eye_icon)
-                                    .icon_only()
-                                    .tooltip(eye_tip)
-                                    .ghost()
-                                    .small()
-                                    .clicked()
-                                {
+                                let ((), eye_resp) = ui
+                                    .container(
+                                        Style::default()
+                                            .w(CONTROL_H)
+                                            .h(CONTROL_H)
+                                            .rounded(RADIUS_MD)
+                                            .bg(t.glass_pill)
+                                            .border(1.0, t.glass_border_subtle)
+                                            .center(),
+                                    )
+                                    .hover(|s| s.bg(t.nav_hover_bg))
+                                    .children_with_response(|ui| {
+                                        ui.icon(eye_icon)
+                                            .size(14.0)
+                                            .text_color(t.on_surface_muted);
+                                    });
+                                if eye_resp.clicked() {
                                     state.show_password = !state.show_password;
                                 }
                             });
@@ -1108,11 +1170,14 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                                 .text_size(LABEL_SM)
                                 .text_color(t.on_surface_muted);
                             ui.key("pop3_host", |ui| {
-                                ui.text_input(&mut state.pop3_host)
-                                    .small()
-                                    .mono()
-                                    .w_fill()
-                                    .placeholder("mail.company.com");
+                                render_control_input(
+                                    ui,
+                                    t,
+                                    &mut state.pop3_host,
+                                    "mail.company.com",
+                                    true,
+                                    false,
+                                );
                             });
                         });
 
@@ -1121,11 +1186,14 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                                 .text_size(LABEL_SM)
                                 .text_color(t.on_surface_muted);
                             ui.key("pop3_port", |ui| {
-                                ui.text_input(&mut state.pop3_port_str)
-                                    .small()
-                                    .mono()
-                                    .w_fill()
-                                    .placeholder("995");
+                                render_control_input(
+                                    ui,
+                                    t,
+                                    &mut state.pop3_port_str,
+                                    "995",
+                                    true,
+                                    false,
+                                );
                             });
                         });
 
@@ -1169,11 +1237,14 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                                 .text_size(LABEL_SM)
                                 .text_color(t.on_surface_muted);
                             ui.key("smtp_host", |ui| {
-                                ui.text_input(&mut state.smtp_host)
-                                    .small()
-                                    .mono()
-                                    .w_fill()
-                                    .placeholder("mail.company.com");
+                                render_control_input(
+                                    ui,
+                                    t,
+                                    &mut state.smtp_host,
+                                    "mail.company.com",
+                                    true,
+                                    false,
+                                );
                             });
                         });
 
@@ -1182,11 +1253,14 @@ fn render_accounts_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Settin
                                 .text_size(LABEL_SM)
                                 .text_color(t.on_surface_muted);
                             ui.key("smtp_port", |ui| {
-                                ui.text_input(&mut state.smtp_port_str)
-                                    .small()
-                                    .mono()
-                                    .w_fill()
-                                    .placeholder("465");
+                                render_control_input(
+                                    ui,
+                                    t,
+                                    &mut state.smtp_port_str,
+                                    "465",
+                                    true,
+                                    false,
+                                );
                             });
                         });
 
@@ -1824,14 +1898,18 @@ fn render_rule_editor_column(
                         )
                         .children(|ui| {
                             ui.key("rule_name_input", |ui| {
-                                ui.text_input(&mut state.rule_name)
-                                    .small()
-                                    .w_fill()
-                                    .placeholder(if is_vi {
+                                render_control_input(
+                                    ui,
+                                    t,
+                                    &mut state.rule_name,
+                                    if is_vi {
                                         "Tên quy tắc..."
                                     } else {
                                         "Rule name..."
-                                    });
+                                    },
+                                    false,
+                                    false,
+                                );
                             });
 
                             ui.row().items_center().gap(SM).children(|ui| {
@@ -1841,43 +1919,38 @@ fn render_rule_editor_column(
                                 );
 
                                 let del_disabled = state.editing_rule_id.is_none();
-                                ui.container(
-                                    Style::default()
-                                        .w(28.0)
-                                        .h(28.0)
-                                        .rounded(RADIUS_FULL)
-                                        .bg(t.glass_pill)
-                                        .border(1.0, t.glass_border_subtle)
-                                        .center(),
-                                )
-                                .hover(|s| {
-                                    if del_disabled {
-                                        s.bg(t.glass_pill)
-                                    } else {
-                                        s.bg(t.danger_hover_bg)
-                                    }
-                                })
-                                .children(|ui| {
-                                    if ui
-                                        .button("")
-                                        .icon(IconName::Trash)
-                                        .icon_only()
-                                        .tooltip(if is_vi {
-                                            "Xóa quy tắc"
+                                let ((), del_resp) = ui
+                                    .container(
+                                        Style::default()
+                                            .w(CONTROL_H)
+                                            .h(CONTROL_H)
+                                            .rounded(RADIUS_MD)
+                                            .bg(t.glass_pill)
+                                            .border(1.0, t.glass_border_subtle)
+                                            .center(),
+                                    )
+                                    .hover(|s| {
+                                        if del_disabled {
+                                            s.bg(t.glass_pill)
                                         } else {
-                                            "Delete rule"
-                                        })
-                                        .ghost()
-                                        .small()
-                                        .disabled(del_disabled)
-                                        .clicked()
-                                    {
-                                        if let Some(id) = state.editing_rule_id.take() {
-                                            ctx.worker.send(AppCommand::DeleteRule(id));
-                                            state.reset_rule_editor(ctx.rules);
+                                            s.bg(t.danger_hover_bg)
                                         }
+                                    })
+                                    .children_with_response(|ui| {
+                                        ui.icon(IconName::Trash)
+                                            .size(14.0)
+                                            .text_color(if del_disabled {
+                                                t.on_surface_muted
+                                            } else {
+                                                t.danger_text
+                                            });
+                                    });
+                                if del_resp.clicked() && !del_disabled {
+                                    if let Some(id) = state.editing_rule_id.take() {
+                                        ctx.worker.send(AppCommand::DeleteRule(id));
+                                        state.reset_rule_editor(ctx.rules);
                                     }
-                                });
+                                }
                             });
                         });
 
@@ -1910,11 +1983,13 @@ fn render_rule_editor_column(
 
                                     ui.container(
                                         Style::row()
+                                            .h(CONTROL_H)
                                             .bg(t.modal_sidebar)
                                             .border(1.0, t.glass_border_subtle)
                                             .rounded(RADIUS_MD)
-                                            .p(2.0)
-                                            .gap(2.0),
+                                            .p(3.0)
+                                            .gap(2.0)
+                                            .items_center(),
                                     )
                                     .children(|ui| {
                                         render_match_mode_btn(
@@ -1986,14 +2061,18 @@ fn render_rule_editor_column(
                                     .text_color(t.on_surface_muted);
 
                                     ui.key("rule_subject_input", |ui| {
-                                        ui.text_input(&mut state.rule_subject_contains)
-                                            .small()
-                                            .w_fill()
-                                            .placeholder(if is_vi {
+                                        render_control_input(
+                                            ui,
+                                            t,
+                                            &mut state.rule_subject_contains,
+                                            if is_vi {
                                                 "Từ khóa tùy chọn..."
                                             } else {
                                                 "Optional keyword..."
-                                            });
+                                            },
+                                            false,
+                                            false,
+                                        );
                                     });
 
                                     ui.checkbox(
@@ -2278,13 +2357,13 @@ fn render_match_mode_btn(
     let ((), resp) = ui
         .container(
             Style::row()
+                .h(28.0)
                 .when(active, |s| {
                     s.bg(t.nav_active_bg)
                         .border(1.0, t.nav_active_border)
                 })
                 .rounded(RADIUS_DEFAULT)
                 .px(SM)
-                .py(XS)
                 .items_center(),
         )
         .hover(|s| {
@@ -2385,9 +2464,9 @@ fn render_folders_labels_tab(
                                     ui.image(bmp).size(18.0, 18.0).alt("Folders");
                                 }
                                 ui.text(if is_vi {
-                                    "Thư mục tùy chỉnh"
+                                    "Thư mục"
                                 } else {
-                                    "Custom Folders"
+                                    "Folders"
                                 })
                                 .text_size(TITLE_SM)
                                 .font_semibold()
@@ -2411,14 +2490,18 @@ fn render_folders_labels_tab(
 
                     ui.row().w_fill().items_center().gap(SM).children(|ui| {
                         ui.key("new_folder_input", |ui| {
-                            ui.text_input(&mut state.new_folder_name)
-                                .small()
-                                .w_fill()
-                                .placeholder(if is_vi {
+                            render_control_input(
+                                ui,
+                                t,
+                                &mut state.new_folder_name,
+                                if is_vi {
                                     "Tên thư mục mới..."
                                 } else {
                                     "New folder name..."
-                                });
+                                },
+                                false,
+                                false,
+                            );
                         });
 
                         let add_folder_label = if is_vi {
@@ -2426,7 +2509,13 @@ fn render_folders_labels_tab(
                         } else {
                             "Add Folder"
                         };
-                        if render_indigo_cta_button(ui, t, add_folder_label, Some(IconName::Plus)) {
+                        if render_indigo_cta_button_w(
+                            ui,
+                            t,
+                            add_folder_label,
+                            Some(IconName::Plus),
+                            Some(120.0),
+                        ) {
                             let name = state.new_folder_name.trim().to_string();
                             if name.is_empty() {
                                 state.folders_banner = Some(StatusBanner::Error(
@@ -2456,11 +2545,11 @@ fn render_folders_labels_tab(
                             ui.container(
                                 Style::row()
                                     .w_fill()
+                                    .h(ROW_H)
                                     .bg(t.card_idle_bg)
-                                    .border(1.0, t.card_idle_border)
+                                    .border(1.0, t.glass_border_subtle)
                                     .rounded(RADIUS_MD)
                                     .px(MD)
-                                    .py(SM)
                                     .items_center()
                                     .justify_between()
                                     .gap(SM),
@@ -2469,9 +2558,14 @@ fn render_folders_labels_tab(
                                 if is_renaming {
                                     ui.row().w_fill().items_center().gap(SM).children(|ui| {
                                         ui.key(("rename_folder_input", &folder.id), |ui| {
-                                            ui.text_input(&mut state.renaming_folder_name)
-                                                .small()
-                                                .w_fill();
+                                            render_control_input(
+                                                ui,
+                                                t,
+                                                &mut state.renaming_folder_name,
+                                                "",
+                                                false,
+                                                false,
+                                            );
                                         });
                                         if render_indigo_cta_button(
                                             ui,
@@ -2536,73 +2630,61 @@ fn render_folders_labels_tab(
                                     ui.row().items_center().gap(SM).children(|ui| {
                                         ui.text(format!("{} msgs", folder.total_count))
                                             .text_size(MONO_SM)
-                                            .text_color(t.on_surface_muted);
+                                            .text_color(t.on_surface_muted)
+                                            .tabular_nums(true);
 
-                                        if !folder.is_system {
-                                            ui.key(("rename_folder_btn", &folder.id), |ui| {
-                                                ui.container(
-                                                    Style::default()
-                                                        .w(26.0)
-                                                        .h(26.0)
-                                                        .rounded(RADIUS_DEFAULT)
-                                                        .bg(t.glass_pill)
-                                                        .border(1.0, t.glass_border_subtle)
-                                                        .center(),
-                                                )
-                                                .hover(|s| s.bg(t.nav_hover_bg))
-                                                .children(|ui| {
-                                                    if ui
-                                                        .button("")
-                                                        .icon(IconName::Edit)
-                                                        .icon_only()
-                                                        .tooltip(if is_vi {
-                                                            "Đổi tên thư mục"
-                                                        } else {
-                                                            "Rename folder"
-                                                        })
-                                                        .ghost()
-                                                        .small()
-                                                        .clicked()
-                                                    {
-                                                        state.renaming_folder_id =
-                                                            Some(folder.id.clone());
-                                                        state.renaming_folder_name =
-                                                            folder.name.clone();
-                                                    }
-                                                });
+                                        ui.container(Style::row().w(60.0).items_center().justify_end().gap(XS))
+                                            .children(|ui| {
+                                                if !folder.is_system {
+                                                    ui.key(("rename_folder_btn", &folder.id), |ui| {
+                                                        let ((), edit_resp) = ui
+                                                            .container(
+                                                                Style::default()
+                                                                    .w(26.0)
+                                                                    .h(26.0)
+                                                                    .rounded(RADIUS_DEFAULT)
+                                                                    .bg(t.glass_pill)
+                                                                    .border(1.0, t.glass_border_subtle)
+                                                                    .center(),
+                                                            )
+                                                            .hover(|s| s.bg(t.nav_hover_bg))
+                                                            .children_with_response(|ui| {
+                                                                ui.icon(IconName::Edit)
+                                                                    .size(13.0)
+                                                                    .text_color(t.on_surface_muted);
+                                                            });
+                                                        if edit_resp.clicked() {
+                                                            state.renaming_folder_id =
+                                                                Some(folder.id.clone());
+                                                            state.renaming_folder_name =
+                                                                folder.name.clone();
+                                                        }
+                                                    });
+                                                    ui.key(("delete_folder_btn", &folder.id), |ui| {
+                                                        let ((), del_resp) = ui
+                                                            .container(
+                                                                Style::default()
+                                                                    .w(26.0)
+                                                                    .h(26.0)
+                                                                    .rounded(RADIUS_DEFAULT)
+                                                                    .bg(t.glass_pill)
+                                                                    .border(1.0, t.glass_border_subtle)
+                                                                    .center(),
+                                                            )
+                                                            .hover(|s| s.bg(t.danger_hover_bg))
+                                                            .children_with_response(|ui| {
+                                                                ui.icon(IconName::Trash)
+                                                                    .size(13.0)
+                                                                    .text_color(t.danger_text);
+                                                            });
+                                                        if del_resp.clicked() {
+                                                            ctx.worker.send(AppCommand::DeleteFolder(
+                                                                folder.id.clone(),
+                                                            ));
+                                                        }
+                                                    });
+                                                }
                                             });
-                                            ui.key(("delete_folder_btn", &folder.id), |ui| {
-                                                ui.container(
-                                                    Style::default()
-                                                        .w(26.0)
-                                                        .h(26.0)
-                                                        .rounded(RADIUS_DEFAULT)
-                                                        .bg(t.glass_pill)
-                                                        .border(1.0, t.glass_border_subtle)
-                                                        .center(),
-                                                )
-                                                .hover(|s| s.bg(t.danger_hover_bg))
-                                                .children(|ui| {
-                                                    if ui
-                                                        .button("")
-                                                        .icon(IconName::Trash)
-                                                        .icon_only()
-                                                        .tooltip(if is_vi {
-                                                            "Xóa thư mục"
-                                                        } else {
-                                                            "Delete folder"
-                                                        })
-                                                        .ghost()
-                                                        .small()
-                                                        .clicked()
-                                                    {
-                                                        ctx.worker.send(AppCommand::DeleteFolder(
-                                                            folder.id.clone(),
-                                                        ));
-                                                    }
-                                                });
-                                            });
-                                        }
                                     });
                                 }
                             });
@@ -2653,23 +2735,27 @@ fn render_folders_labels_tab(
 
                     ui.row().w_fill().items_center().gap(SM).children(|ui| {
                         ui.key("new_label_input", |ui| {
-                            ui.text_input(&mut state.new_label_name)
-                                .small()
-                                .w_fill()
-                                .placeholder(if is_vi {
+                            render_control_input(
+                                ui,
+                                t,
+                                &mut state.new_label_name,
+                                if is_vi {
                                     "Tên nhãn mới..."
                                 } else {
                                     "New label name..."
-                                });
+                                },
+                                false,
+                                false,
+                            );
                         });
 
                         ui.container(
                             Style::row()
+                                .h(CONTROL_H)
                                 .bg(t.modal_sidebar)
                                 .border(1.0, t.glass_border_subtle)
                                 .rounded(RADIUS_FULL)
                                 .px(SM)
-                                .py(XS)
                                 .gap(XS)
                                 .items_center(),
                         )
@@ -2680,8 +2766,8 @@ fn render_folders_labels_tab(
                                 let ((), swatch_resp) = ui
                                     .container(
                                         Style::default()
-                                            .w(22.0)
-                                            .h(22.0)
+                                            .w(20.0)
+                                            .h(20.0)
                                             .rounded(RADIUS_FULL)
                                             .when(selected, |s| {
                                                 s.border(2.0, t.on_surface).p(2.0)
@@ -2691,8 +2777,8 @@ fn render_folders_labels_tab(
                                     .children_with_response(|ui| {
                                         ui.container(
                                             Style::default()
-                                                .w(if selected { 14.0 } else { 18.0 })
-                                                .h(if selected { 14.0 } else { 18.0 })
+                                                .w(if selected { 12.0 } else { 16.0 })
+                                                .h(if selected { 12.0 } else { 16.0 })
                                                 .rounded(RADIUS_FULL)
                                                 .bg(color),
                                         );
@@ -2704,7 +2790,13 @@ fn render_folders_labels_tab(
                         });
 
                         let add_lbl = if is_vi { "Tạo nhãn" } else { "Add Label" };
-                        if render_indigo_cta_button(ui, t, add_lbl, Some(IconName::Plus)) {
+                        if render_indigo_cta_button_w(
+                            ui,
+                            t,
+                            add_lbl,
+                            Some(IconName::Plus),
+                            Some(120.0),
+                        ) {
                             let name = state.new_label_name.trim().to_string();
                             if name.is_empty() {
                                 state.folders_banner = Some(StatusBanner::Error(
@@ -2740,11 +2832,11 @@ fn render_folders_labels_tab(
                                 ui.container(
                                     Style::row()
                                         .w_fill()
+                                        .h(ROW_H)
                                         .bg(t.card_idle_bg)
-                                        .border(1.0, t.card_idle_border)
+                                        .border(1.0, t.glass_border_subtle)
                                         .rounded(RADIUS_MD)
                                         .px(MD)
-                                        .py(SM)
                                         .items_center()
                                         .justify_between()
                                         .gap(SM),
@@ -2782,39 +2874,35 @@ fn render_folders_labels_tab(
                                     ui.row().items_center().gap(SM).children(|ui| {
                                         ui.text(format!("{} msgs", label.message_count))
                                             .text_size(MONO_SM)
-                                            .text_color(t.on_surface_muted);
+                                            .text_color(t.on_surface_muted)
+                                            .tabular_nums(true);
 
-                                        ui.key(("delete_label_btn", &label.id), |ui| {
-                                            ui.container(
-                                                Style::default()
-                                                    .w(26.0)
-                                                    .h(26.0)
-                                                    .rounded(RADIUS_DEFAULT)
-                                                    .bg(t.glass_pill)
-                                                    .border(1.0, t.glass_border_subtle)
-                                                    .center(),
-                                            )
-                                            .hover(|s| s.bg(t.danger_hover_bg))
+                                        ui.container(Style::row().w(32.0).items_center().justify_end())
                                             .children(|ui| {
-                                                if ui
-                                                    .button("")
-                                                    .icon(IconName::Trash)
-                                                    .icon_only()
-                                                    .tooltip(if is_vi {
-                                                        "Xóa nhãn"
-                                                    } else {
-                                                        "Delete label"
-                                                    })
-                                                    .ghost()
-                                                    .small()
-                                                    .clicked()
-                                                {
-                                                    ctx.worker.send(AppCommand::DeleteLabel(
-                                                        label.id.clone(),
-                                                    ));
-                                                }
+                                                ui.key(("delete_label_btn", &label.id), |ui| {
+                                                    let ((), del_resp) = ui
+                                                        .container(
+                                                            Style::default()
+                                                                .w(26.0)
+                                                                .h(26.0)
+                                                                .rounded(RADIUS_DEFAULT)
+                                                                .bg(t.glass_pill)
+                                                                .border(1.0, t.glass_border_subtle)
+                                                                .center(),
+                                                        )
+                                                        .hover(|s| s.bg(t.danger_hover_bg))
+                                                        .children_with_response(|ui| {
+                                                            ui.icon(IconName::Trash)
+                                                                .size(13.0)
+                                                                .text_color(t.danger_text);
+                                                        });
+                                                    if del_resp.clicked() {
+                                                        ctx.worker.send(AppCommand::DeleteLabel(
+                                                            label.id.clone(),
+                                                        ));
+                                                    }
+                                                });
                                             });
-                                        });
                                     });
                                 });
                             }
