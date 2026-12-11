@@ -219,6 +219,10 @@ pub(crate) fn compose_remove_att_tip(lang: Lang) -> &'static str {
     tr(lang, "Remove attachment", "Gỡ tệp đính kèm")
 }
 
+pub(crate) fn compose_remove_chip_tip(lang: Lang) -> &'static str {
+    tr(lang, "Remove recipient", "Gỡ người nhận")
+}
+
 pub(crate) fn compose_signature_prefix(lang: Lang) -> &'static str {
     tr(lang, "Signature:", "Chữ ký:")
 }

@@ -55,6 +55,9 @@ pub struct ComposeModalState {
     pub to_addrs: String,
     pub cc_addrs: String,
     pub bcc_addrs: String,
+    pub to_chips: Vec<String>,
+    pub cc_chips: Vec<String>,
+    pub bcc_chips: Vec<String>,
     pub show_cc: bool,
     pub show_bcc: bool,
     pub active_recipient_field: RecipientField,
@@ -81,6 +84,7 @@ pub struct ComposeModalState {
     pub normal_selected_field: ComposeFocusTarget,
     pub pending_discard_at: Option<std::time::Instant>,
     pub pending_blur: bool,
+    pub pending_caret_end: Option<ComposeFocusTarget>,
 }
 
 impl ComposeModalState {
@@ -93,6 +97,9 @@ impl ComposeModalState {
             to_addrs: String::new(),
             cc_addrs: String::new(),
             bcc_addrs: String::new(),
+            to_chips: Vec::new(),
+            cc_chips: Vec::new(),
+            bcc_chips: Vec::new(),
             show_cc: false,
             show_bcc: false,
             active_recipient_field: RecipientField::To,
@@ -119,11 +126,174 @@ impl ComposeModalState {
             normal_selected_field: ComposeFocusTarget::To,
             pending_discard_at: None,
             pending_blur: false,
+            pending_caret_end: None,
         }
     }
 
+    pub fn hydrate_recipients_from_strings(&mut self) {
+        let mut seen = self.existing_chips_email_set();
+        let mut take_into = |raw: &mut String, chips: &mut Vec<String>| {
+            for part in raw.split([',', ';']) {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let email = extract_bare_email_lower(trimmed);
+                if !email.is_empty() && seen.insert(email) {
+                    chips.push(trimmed.to_string());
+                }
+            }
+            raw.clear();
+        };
+        take_into(&mut self.to_addrs, &mut self.to_chips);
+        take_into(&mut self.cc_addrs, &mut self.cc_chips);
+        take_into(&mut self.bcc_addrs, &mut self.bcc_chips);
+        if !self.cc_chips.is_empty() {
+            self.show_cc = true;
+        }
+        if !self.bcc_chips.is_empty() {
+            self.show_bcc = true;
+        }
+    }
+
+    pub fn combined_to(&self) -> String {
+        combine_chips_and_live(&self.to_chips, &self.to_addrs)
+    }
+
+    pub fn combined_cc(&self) -> String {
+        combine_chips_and_live(&self.cc_chips, &self.cc_addrs)
+    }
+
+    pub fn combined_bcc(&self) -> String {
+        combine_chips_and_live(&self.bcc_chips, &self.bcc_addrs)
+    }
+
+    pub fn has_any_recipient(&self) -> bool {
+        !self.to_chips.is_empty()
+            || !self.to_addrs.trim().is_empty()
+            || !self.cc_chips.is_empty()
+            || !self.cc_addrs.trim().is_empty()
+            || !self.bcc_chips.is_empty()
+            || !self.bcc_addrs.trim().is_empty()
+    }
+
+    fn existing_chips_email_set(&self) -> HashSet<String> {
+        let mut set = HashSet::new();
+        for chip in self
+            .to_chips
+            .iter()
+            .chain(self.cc_chips.iter())
+            .chain(self.bcc_chips.iter())
+        {
+            let email = extract_bare_email_lower(chip);
+            if !email.is_empty() {
+                set.insert(email);
+            }
+        }
+        set
+    }
+
+    pub fn existing_recipient_emails(&self) -> HashSet<String> {
+        let mut set = self.existing_chips_email_set();
+        for raw in [&self.to_addrs, &self.cc_addrs, &self.bcc_addrs] {
+            for part in raw.split([',', ';']) {
+                let email = extract_bare_email_lower(part);
+                if !email.is_empty() {
+                    set.insert(email);
+                }
+            }
+        }
+        set
+    }
+
+    fn chips_and_live_mut(&mut self, field: RecipientField) -> (&mut Vec<String>, &mut String) {
+        match field {
+            RecipientField::To => (&mut self.to_chips, &mut self.to_addrs),
+            RecipientField::Cc => (&mut self.cc_chips, &mut self.cc_addrs),
+            RecipientField::Bcc => (&mut self.bcc_chips, &mut self.bcc_addrs),
+        }
+    }
+
+    pub fn commit_delimited_recipients(&mut self, field: RecipientField) -> bool {
+        let live_has_delim = match field {
+            RecipientField::To => self.to_addrs.contains(',') || self.to_addrs.contains(';'),
+            RecipientField::Cc => self.cc_addrs.contains(',') || self.cc_addrs.contains(';'),
+            RecipientField::Bcc => self.bcc_addrs.contains(',') || self.bcc_addrs.contains(';'),
+        };
+        if !live_has_delim {
+            return false;
+        }
+        let mut existing = self.existing_chips_email_set();
+        for (f, raw) in [
+            (RecipientField::To, &self.to_addrs),
+            (RecipientField::Cc, &self.cc_addrs),
+            (RecipientField::Bcc, &self.bcc_addrs),
+        ] {
+            if f != field {
+                for part in raw.split([',', ';']) {
+                    let email = extract_bare_email_lower(part);
+                    if !email.is_empty() {
+                        existing.insert(email);
+                    }
+                }
+            }
+        }
+
+        let (chips, live) = self.chips_and_live_mut(field);
+        let raw = std::mem::take(live);
+        let mut parts: Vec<&str> = raw.split([',', ';']).collect();
+        let trailing = parts.pop().unwrap_or("").trim_start().to_string();
+        for seg in parts {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let email = extract_bare_email_lower(trimmed);
+            if !email.is_empty() && existing.insert(email) {
+                chips.push(trimmed.to_string());
+            }
+        }
+        *live = trailing;
+        let target = focus_target_for_recipient(field);
+        self.pending_caret_end = Some(target);
+        true
+    }
+
+    pub fn commit_live_recipient(&mut self, field: RecipientField) -> bool {
+        let trimmed = match field {
+            RecipientField::To => self.to_addrs.trim().to_string(),
+            RecipientField::Cc => self.cc_addrs.trim().to_string(),
+            RecipientField::Bcc => self.bcc_addrs.trim().to_string(),
+        };
+        if !trimmed.contains('@') {
+            return false;
+        }
+        let existing = self.existing_chips_email_set();
+        let email = extract_bare_email_lower(&trimmed);
+        let (chips, live) = self.chips_and_live_mut(field);
+        if !email.is_empty() && !existing.contains(&email) {
+            chips.push(trimmed);
+        }
+        live.clear();
+        let target = focus_target_for_recipient(field);
+        self.pending_focus = Some(target);
+        self.pending_caret_end = Some(target);
+        true
+    }
+
+    pub fn pop_last_chip(&mut self, field: RecipientField) -> bool {
+        let (chips, live) = self.chips_and_live_mut(field);
+        if !live.is_empty() || chips.is_empty() {
+            return false;
+        }
+        chips.pop();
+        let target = focus_target_for_recipient(field);
+        self.pending_caret_end = Some(target);
+        true
+    }
+
     pub fn recommended_initial_focus(&self) -> ComposeFocusTarget {
-        if self.to_addrs.trim().is_empty() {
+        if self.to_chips.is_empty() && self.to_addrs.trim().is_empty() {
             ComposeFocusTarget::To
         } else if self.subject.trim().is_empty() {
             ComposeFocusTarget::Subject
@@ -536,6 +706,7 @@ fn extract_active_token(raw: &str) -> &str {
     raw.rsplit(',').next().map(str::trim).unwrap_or("")
 }
 
+#[cfg(test)]
 pub fn replace_last_recipient_token(raw: &str, formatted: &str) -> String {
     match raw.rfind(',') {
         Some(idx) => {
@@ -543,17 +714,6 @@ pub fn replace_last_recipient_token(raw: &str, formatted: &str) -> String {
             format!("{prefix} {formatted}, ")
         }
         None => format!("{formatted}, "),
-    }
-}
-
-fn append_recipient_entry(raw: &mut String, formatted: &str) {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        *raw = format!("{formatted}, ");
-    } else if trimmed.ends_with(',') {
-        *raw = format!("{trimmed} {formatted}, ");
-    } else {
-        *raw = format!("{trimmed}, {formatted}, ");
     }
 }
 
@@ -571,6 +731,7 @@ fn extract_bare_email_lower(raw: &str) -> String {
     candidate.to_ascii_lowercase()
 }
 
+#[cfg(test)]
 pub fn existing_recipient_emails(to: &str, cc: &str, bcc: &str) -> HashSet<String> {
     let mut set = HashSet::new();
     for raw in [to, cc, bcc] {
@@ -625,23 +786,62 @@ pub fn insert_contact_into_recipient_field(
     contact: &Contact,
     replace_token: bool,
 ) -> bool {
-    let existing = existing_recipient_emails(&state.to_addrs, &state.cc_addrs, &state.bcc_addrs);
+    let existing = state.existing_recipient_emails();
     let email_lower = contact.email.trim().to_ascii_lowercase();
+    let target = state.active_recipient_focus_target();
     if email_lower.is_empty() || existing.contains(&email_lower) {
         if replace_token {
             let field = state.active_field_mut();
             *field = strip_last_recipient_token(field);
+            state.pending_caret_end = Some(target);
         }
         return false;
     }
     let formatted = format_contact_recipient(contact);
-    let field = state.active_field_mut();
+    let active_field = state.active_recipient_field;
+    let (chips, live) = state.chips_and_live_mut(active_field);
+    chips.push(formatted);
     if replace_token {
-        *field = replace_last_recipient_token(field, &formatted);
-    } else {
-        append_recipient_entry(field, &formatted);
+        *live = strip_last_recipient_token(live);
+        if live.trim().is_empty() {
+            live.clear();
+        }
     }
+    state.pending_focus = Some(target);
+    state.pending_caret_end = Some(target);
     true
+}
+
+fn focus_target_for_recipient(field: RecipientField) -> ComposeFocusTarget {
+    match field {
+        RecipientField::To => ComposeFocusTarget::To,
+        RecipientField::Cc => ComposeFocusTarget::Cc,
+        RecipientField::Bcc => ComposeFocusTarget::Bcc,
+    }
+}
+
+fn combine_chips_and_live(chips: &[String], live: &str) -> String {
+    let mut parts: Vec<&str> = chips
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let trimmed_live = live.trim();
+    if !trimmed_live.is_empty() {
+        parts.push(trimmed_live);
+    }
+    parts.join(", ")
+}
+
+fn chip_display_label(entry: &str) -> &str {
+    let trimmed = entry.trim();
+    if let Some((name, _)) = trimmed.rsplit_once('<') {
+        let name = name.trim().trim_matches('"');
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    trimmed
 }
 
 fn step_selection_index(current: usize, len: usize, delta: isize) -> usize {
@@ -724,8 +924,7 @@ pub fn render_compose_modal(
 ) -> ComposeModalAction {
     let mut action = ComposeModalAction::None;
 
-    let existing_emails =
-        existing_recipient_emails(&state.to_addrs, &state.cc_addrs, &state.bcc_addrs);
+    let existing_emails = state.existing_recipient_emails();
     let active_token = extract_active_token(state.active_field_str()).to_string();
     if state.autocomplete_last_token != active_token {
         state.autocomplete_last_token = active_token.clone();
@@ -762,8 +961,10 @@ pub fn render_compose_modal(
         state.picker_selected_idx = 0;
     }
 
-    let show_cc_row = state.show_cc || !state.cc_addrs.trim().is_empty();
-    let show_bcc_row = state.show_bcc || !state.bcc_addrs.trim().is_empty();
+    let show_cc_row =
+        state.show_cc || !state.cc_chips.is_empty() || !state.cc_addrs.trim().is_empty();
+    let show_bcc_row =
+        state.show_bcc || !state.bcc_chips.is_empty() || !state.bcc_addrs.trim().is_empty();
 
     let mut just_blurred = false;
     if state.pending_blur {
@@ -1173,9 +1374,25 @@ pub fn render_compose_modal(
                 // Main content stack
                 let shortcuts_h = if state.show_shortcuts_help { 176.0 } else { 0.0 };
                 let error_h = if has_error { 44.0 } else { 0.0 };
+                let chip_row_extra = |chips: &[String]| -> f32 {
+                    if chips.is_empty() {
+                        0.0
+                    } else {
+                        (((chips.len() + 1) / 3) as f32) * 28.0
+                    }
+                };
                 let fields_card_h = 78.0
-                    + if show_cc_row { 39.0 } else { 0.0 }
-                    + if show_bcc_row { 39.0 } else { 0.0 };
+                    + chip_row_extra(&state.to_chips)
+                    + if show_cc_row {
+                        39.0 + chip_row_extra(&state.cc_chips)
+                    } else {
+                        0.0
+                    }
+                    + if show_bcc_row {
+                        39.0 + chip_row_extra(&state.bcc_chips)
+                    } else {
+                        0.0
+                    };
                 let autocomplete_h = if autocomplete_matches.is_empty() {
                     0.0
                 } else {
@@ -1235,48 +1452,42 @@ pub fn render_compose_modal(
                     ui.container(
                         Style::column()
                             .w_fill()
-                            .h(fields_card_h)
+                            .min_h(fields_card_h)
                             .bg(t.modal_card_bg)
                             .border(1.0, t.glass_border_subtle)
-                            .rounded(RADIUS_LG)
-                            .overflow_hidden(),
+                            .rounded(RADIUS_LG),
                     )
                     .children(|ui| {
+                        let allow_enter_commit = autocomplete_matches.is_empty()
+                            && !state.show_contact_picker
+                            && state.vim_mode == ComposeVimMode::Insert;
+
                         // To row + Contacts picker button + Cc/Bcc toggles
                         let to_normal_sel = state.vim_mode == ComposeVimMode::Normal
                             && state.normal_selected_field == ComposeFocusTarget::To;
                         ui.container(
                             Style::row()
                                 .w_fill()
-                                .h(38.0)
+                                .min_h(38.0)
                                 .px(MD)
+                                .py(6.0)
                                 .when(to_normal_sel, |s| s.bg(t.nav_active_bg))
                                 .items_center()
                                 .justify_between()
                                 .gap(SM),
                         )
                         .children(|ui| {
-                            ui.row().w_fill().items_center().gap(MD).children(|ui| {
+                            ui.row().w_fill().min_w(0.0).items_center().gap(MD).children(|ui| {
                                 field_label(ui, t, i18n::compose_to_label(lang));
-                                let prev_to = state.to_addrs.clone();
-                                let to_resp = ui
-                                    .text_input(&mut state.to_addrs)
-                                    .unframed()
-                                    .w_fill()
-                                    .placeholder(i18n::compose_to_placeholder(lang))
-                                    .response();
-                                if state.pending_focus == Some(ComposeFocusTarget::To) {
-                                    ui.focus(&to_resp);
-                                    state.pending_focus = None;
-                                }
-                                if !just_blurred && to_resp.focused() {
-                                    state.focused_field = Some(ComposeFocusTarget::To);
-                                    state.normal_selected_field = ComposeFocusTarget::To;
-                                    state.vim_mode = ComposeVimMode::Insert;
-                                }
-                                if to_resp.clicked() || state.to_addrs != prev_to {
-                                    state.active_recipient_field = RecipientField::To;
-                                }
+                                render_recipient_chips_and_input(
+                                    ui,
+                                    t,
+                                    lang,
+                                    state,
+                                    RecipientField::To,
+                                    just_blurred,
+                                    allow_enter_commit,
+                                );
                             });
 
                             ui.row().items_center().gap(XS).children(|ui| {
@@ -1338,33 +1549,24 @@ pub fn render_compose_modal(
                             ui.container(
                                 Style::row()
                                     .w_fill()
-                                    .h(38.0)
+                                    .min_h(38.0)
                                     .px(MD)
+                                    .py(6.0)
                                     .when(cc_normal_sel, |s| s.bg(t.nav_active_bg))
                                     .items_center()
                                     .gap(MD),
                             )
                             .children(|ui| {
                                 field_label(ui, t, "Cc");
-                                let prev_cc = state.cc_addrs.clone();
-                                let cc_resp = ui
-                                    .text_input(&mut state.cc_addrs)
-                                    .unframed()
-                                    .w_fill()
-                                    .placeholder(i18n::compose_to_placeholder(lang))
-                                    .response();
-                                if state.pending_focus == Some(ComposeFocusTarget::Cc) {
-                                    ui.focus(&cc_resp);
-                                    state.pending_focus = None;
-                                }
-                                if !just_blurred && cc_resp.focused() {
-                                    state.focused_field = Some(ComposeFocusTarget::Cc);
-                                    state.normal_selected_field = ComposeFocusTarget::Cc;
-                                    state.vim_mode = ComposeVimMode::Insert;
-                                }
-                                if cc_resp.clicked() || state.cc_addrs != prev_cc {
-                                    state.active_recipient_field = RecipientField::Cc;
-                                }
+                                render_recipient_chips_and_input(
+                                    ui,
+                                    t,
+                                    lang,
+                                    state,
+                                    RecipientField::Cc,
+                                    just_blurred,
+                                    allow_enter_commit,
+                                );
                             });
                         }
 
@@ -1375,33 +1577,24 @@ pub fn render_compose_modal(
                             ui.container(
                                 Style::row()
                                     .w_fill()
-                                    .h(38.0)
+                                    .min_h(38.0)
                                     .px(MD)
+                                    .py(6.0)
                                     .when(bcc_normal_sel, |s| s.bg(t.nav_active_bg))
                                     .items_center()
                                     .gap(MD),
                             )
                             .children(|ui| {
                                 field_label(ui, t, "Bcc");
-                                let prev_bcc = state.bcc_addrs.clone();
-                                let bcc_resp = ui
-                                    .text_input(&mut state.bcc_addrs)
-                                    .unframed()
-                                    .w_fill()
-                                    .placeholder(i18n::compose_to_placeholder(lang))
-                                    .response();
-                                if state.pending_focus == Some(ComposeFocusTarget::Bcc) {
-                                    ui.focus(&bcc_resp);
-                                    state.pending_focus = None;
-                                }
-                                if !just_blurred && bcc_resp.focused() {
-                                    state.focused_field = Some(ComposeFocusTarget::Bcc);
-                                    state.normal_selected_field = ComposeFocusTarget::Bcc;
-                                    state.vim_mode = ComposeVimMode::Insert;
-                                }
-                                if bcc_resp.clicked() || state.bcc_addrs != prev_bcc {
-                                    state.active_recipient_field = RecipientField::Bcc;
-                                }
+                                render_recipient_chips_and_input(
+                                    ui,
+                                    t,
+                                    lang,
+                                    state,
+                                    RecipientField::Bcc,
+                                    just_blurred,
+                                    allow_enter_commit,
+                                );
                             });
                         }
 
@@ -2194,6 +2387,155 @@ fn render_signature_selector_panel(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_recipient_chips_and_input(
+    ui: &mut Ui<'_>,
+    t: Theme,
+    lang: Lang,
+    state: &mut ComposeModalState,
+    field: RecipientField,
+    just_blurred: bool,
+    allow_enter_commit: bool,
+) {
+    let target = focus_target_for_recipient(field);
+    let mut remove_idx: Option<usize> = None;
+
+    ui.row()
+        .w_fill()
+        .min_w(0.0)
+        .flex_wrap()
+        .items_center()
+        .gap(XS)
+        .children(|ui| {
+            let chips = match field {
+                RecipientField::To => &state.to_chips,
+                RecipientField::Cc => &state.cc_chips,
+                RecipientField::Bcc => &state.bcc_chips,
+            };
+            for (idx, chip) in chips.iter().enumerate() {
+                let label = chip_display_label(chip);
+                let ((), chip_resp) = ui
+                    .container(
+                        Style::row()
+                            .h(24.0)
+                            .bg(t.primary_tint)
+                            .border(1.0, t.card_selected_border)
+                            .rounded(RADIUS_FULL)
+                            .pl(8.0)
+                            .pr(4.0)
+                            .gap(4.0)
+                            .items_center(),
+                    )
+                    .children_with_response(|ui| {
+                        ui.text(label)
+                            .text_size(11.0)
+                            .font_medium()
+                            .text_color(t.on_primary_tint);
+                        if ui
+                            .button("")
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .tooltip(i18n::compose_remove_chip_tip(lang))
+                            .ghost()
+                            .small()
+                            .clicked()
+                        {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                ui.tooltip(&chip_resp, chip.as_str());
+            }
+
+            let placeholder = match field {
+                RecipientField::To if state.to_chips.is_empty() => i18n::compose_to_placeholder(lang),
+                RecipientField::Cc if state.cc_chips.is_empty() => i18n::compose_to_placeholder(lang),
+                RecipientField::Bcc if state.bcc_chips.is_empty() => i18n::compose_to_placeholder(lang),
+                _ => "",
+            };
+            let (prev_val, resp) = {
+                let live = match field {
+                    RecipientField::To => &mut state.to_addrs,
+                    RecipientField::Cc => &mut state.cc_addrs,
+                    RecipientField::Bcc => &mut state.bcc_addrs,
+                };
+                let prev = live.clone();
+                let resp = ui
+                    .container(Style::row().w_fill().min_w(120.0))
+                    .children(|ui| {
+                        ui.text_input(live)
+                            .unframed()
+                            .w_fill()
+                            .placeholder(placeholder)
+                            .response()
+                    });
+                (prev, resp)
+            };
+
+            let live_len = match field {
+                RecipientField::To => state.to_addrs.len(),
+                RecipientField::Cc => state.cc_addrs.len(),
+                RecipientField::Bcc => state.bcc_addrs.len(),
+            };
+            if state.pending_focus == Some(target) {
+                ui.focus(&resp);
+                ui.select_text(&resp, live_len..live_len);
+                state.pending_focus = None;
+                if state.pending_caret_end == Some(target) {
+                    state.pending_caret_end = None;
+                }
+            } else if state.pending_caret_end == Some(target) {
+                ui.select_text(&resp, live_len..live_len);
+                state.pending_caret_end = None;
+            }
+
+            if !just_blurred && resp.focused() {
+                state.focused_field = Some(target);
+                state.normal_selected_field = target;
+                state.vim_mode = ComposeVimMode::Insert;
+            }
+
+            let changed = match field {
+                RecipientField::To => state.to_addrs != prev_val,
+                RecipientField::Cc => state.cc_addrs != prev_val,
+                RecipientField::Bcc => state.bcc_addrs != prev_val,
+            };
+            if resp.clicked() || changed {
+                state.active_recipient_field = field;
+            }
+
+            if changed {
+                state.commit_delimited_recipients(field);
+            }
+
+            if resp.focused() && allow_enter_commit {
+                let is_live_empty = match field {
+                    RecipientField::To => state.to_addrs.is_empty(),
+                    RecipientField::Cc => state.cc_addrs.is_empty(),
+                    RecipientField::Bcc => state.bcc_addrs.is_empty(),
+                };
+                let has_chips = match field {
+                    RecipientField::To => !state.to_chips.is_empty(),
+                    RecipientField::Cc => !state.cc_chips.is_empty(),
+                    RecipientField::Bcc => !state.bcc_chips.is_empty(),
+                };
+                if is_live_empty && has_chips && ui.take_key(Key::Backspace) {
+                    state.pop_last_chip(field);
+                } else if ui.take_key(Key::Enter) {
+                    state.commit_live_recipient(field);
+                }
+            }
+        });
+
+    if let Some(idx) = remove_idx {
+        let (chips, _) = state.chips_and_live_mut(field);
+        if idx < chips.len() {
+            chips.remove(idx);
+        }
+        state.pending_focus = Some(target);
+        state.pending_caret_end = Some(target);
+    }
+}
+
 fn render_compose_shortcuts_strip(
     ui: &mut Ui<'_>,
     t: Theme,
@@ -2551,5 +2893,65 @@ mod tests {
         assert_eq!(state.normal_selected_field, ComposeFocusTarget::Cc);
         state.step_normal_selection(-1, true, true);
         assert_eq!(state.normal_selected_field, ComposeFocusTarget::To);
+    }
+
+    #[test]
+    fn chips_commit_deduplicate_across_fields_and_combine() {
+        let mut state = ComposeModalState::new("acc1".into());
+        let c1 = Contact {
+            id: "1".into(),
+            name: "Alice".into(),
+            email: "alice@example.com".into(),
+            ..Default::default()
+        };
+        let c2 = Contact {
+            id: "2".into(),
+            name: "Bob".into(),
+            email: "bob@example.com".into(),
+            ..Default::default()
+        };
+
+        state.active_recipient_field = RecipientField::To;
+        state.to_addrs = "ali".into();
+        assert!(insert_contact_into_recipient_field(&mut state, &c1, true));
+        assert_eq!(state.to_chips, vec!["Alice <alice@example.com>"]);
+        assert!(state.to_addrs.is_empty());
+        assert_eq!(state.pending_focus, Some(ComposeFocusTarget::To));
+        assert_eq!(state.pending_caret_end, Some(ComposeFocusTarget::To));
+
+        // Duplicate across Cc is rejected
+        state.active_recipient_field = RecipientField::Cc;
+        assert!(!insert_contact_into_recipient_field(&mut state, &c1, false));
+        assert!(state.cc_chips.is_empty());
+
+        // Second contact in Cc succeeds
+        assert!(insert_contact_into_recipient_field(&mut state, &c2, false));
+        state.cc_addrs = "charlie@example.com".into();
+        assert_eq!(
+            state.combined_to(),
+            "Alice <alice@example.com>"
+        );
+        assert_eq!(
+            state.combined_cc(),
+            "Bob <bob@example.com>, charlie@example.com"
+        );
+    }
+
+    #[test]
+    fn manual_comma_semicolon_commit_and_backspace_pop() {
+        let mut state = ComposeModalState::new("acc1".into());
+        state.to_addrs = "a@b.com, c@d.com; ".into();
+        assert!(state.commit_delimited_recipients(RecipientField::To));
+        assert_eq!(state.to_chips, vec!["a@b.com", "c@d.com"]);
+        assert!(state.to_addrs.is_empty());
+        assert_eq!(state.pending_caret_end, Some(ComposeFocusTarget::To));
+
+        assert!(state.pop_last_chip(RecipientField::To));
+        assert_eq!(state.to_chips, vec!["a@b.com"]);
+
+        // Does not pop when live input is non-empty
+        state.to_addrs = "x".into();
+        assert!(!state.pop_last_chip(RecipientField::To));
+        assert_eq!(state.to_chips, vec!["a@b.com"]);
     }
 }

@@ -352,11 +352,25 @@ impl SnapMailApp {
             Some("compose-vim") => {
                 let mut modal = ComposeModalState::new(account_id.clone());
                 modal.to_addrs = "quan.tran@partner.vn".to_string();
+                modal.hydrate_recipients_from_strings();
                 modal.subject = "Báo cáo tiến độ PoC tuần 2".to_string();
                 modal.body = "Chào anh Quân,\n\nBên mình đã nhận được tài liệu nghiệm thu và đang tiến hành kiểm tra.".to_string();
                 modal.show_shortcuts_help = true;
                 modal.normal_selected_field = crate::compose_modal::ComposeFocusTarget::Subject;
                 modal.enter_normal_mode();
+                compose_modal = Some(modal);
+            }
+            Some("compose-chips") => {
+                let mut modal = ComposeModalState::new(account_id.clone());
+                modal.to_chips = vec![
+                    "Trần Minh Quân <quan.tran@partner.vn>".to_string(),
+                    "Lê Nhật Quang <quang.le@huongviet.vn>".to_string(),
+                ];
+                modal.to_addrs = "ng".to_string();
+                modal.subject = "Báo cáo tiến độ PoC tuần 2".to_string();
+                modal.body = "Chào mọi người,\n\nBên mình đã cập nhật lộ trình triển khai tuần mới.".to_string();
+                modal.pending_focus = Some(crate::compose_modal::ComposeFocusTarget::To);
+                modal.pending_caret_end = Some(crate::compose_modal::ComposeFocusTarget::To);
                 compose_modal = Some(modal);
             }
             Some("contacts") => contacts_modal.open(),
@@ -551,6 +565,7 @@ impl SnapMailApp {
     fn open_compose_modal_to(&mut self, to_addr: String) {
         let mut modal = ComposeModalState::new(self.account_id.clone());
         modal.to_addrs = to_addr;
+        modal.hydrate_recipients_from_strings();
         modal.refresh_initial_focus();
         if let Some(sig) = self
             .signatures
@@ -599,6 +614,7 @@ impl SnapMailApp {
             status,
             ..ComposeModalState::new(draft.account_id.clone())
         };
+        modal.hydrate_recipients_from_strings();
         modal.refresh_initial_focus();
         self.compose_modal = Some(modal);
     }
@@ -4400,7 +4416,7 @@ impl SnapMailApp {
                 self.compose_modal = Some(modal);
             }
             ComposeModalAction::Close => {
-                if !modal.to_addrs.trim().is_empty()
+                if modal.has_any_recipient()
                     || !modal.subject.trim().is_empty()
                     || !modal.body.trim().is_empty()
                     || !modal.attachment_paths.is_empty()
@@ -4413,9 +4429,9 @@ impl SnapMailApp {
                         account_id: modal.account_id.clone(),
                         reply_to_message_id: modal.reply_to_message_id.clone(),
                         mode: modal.mode.clone(),
-                        to_addrs: modal.to_addrs.clone(),
-                        cc_addrs: modal.cc_addrs.clone(),
-                        bcc_addrs: modal.bcc_addrs.clone(),
+                        to_addrs: modal.combined_to(),
+                        cc_addrs: modal.combined_cc(),
+                        bcc_addrs: modal.combined_bcc(),
                         subject: modal.subject.clone(),
                         body: modal.body.clone(),
                         attachments: modal.attachment_paths.clone(),
@@ -4433,9 +4449,9 @@ impl SnapMailApp {
                     account_id: modal.account_id.clone(),
                     reply_to_message_id: modal.reply_to_message_id.clone(),
                     mode: modal.mode.clone(),
-                    to_addrs: modal.to_addrs.clone(),
-                    cc_addrs: modal.cc_addrs.clone(),
-                    bcc_addrs: modal.bcc_addrs.clone(),
+                    to_addrs: modal.combined_to(),
+                    cc_addrs: modal.combined_cc(),
+                    bcc_addrs: modal.combined_bcc(),
                     subject: modal.subject.clone(),
                     body: modal.body.clone(),
                     attachments: modal.attachment_paths.clone(),
@@ -4456,9 +4472,9 @@ impl SnapMailApp {
             }
             ComposeModalAction::Send => {
                 let (to, cc, bcc) = deduplicate_recipients(
-                    split_addrs(&modal.to_addrs),
-                    split_addrs(&modal.cc_addrs),
-                    split_addrs(&modal.bcc_addrs),
+                    split_addrs(&modal.combined_to()),
+                    split_addrs(&modal.combined_cc()),
+                    split_addrs(&modal.combined_bcc()),
                 );
                 if to.is_empty() {
                     let msg = match self.lang {
