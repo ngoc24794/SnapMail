@@ -528,6 +528,7 @@ impl SnapMailApp {
             bcc_addrs: c.bcc_addrs.clone(),
             subject: c.subject.clone(),
             body: c.body.clone(),
+            attachments: Vec::new(),
             updated_ts: Local::now().timestamp(),
         };
         self.send_cmd(AppCommand::SaveDraft(draft));
@@ -906,6 +907,7 @@ impl SnapMailApp {
                         };
                         self.pending_toasts.push(msg);
                     }
+                    AppEvent::AppSettingsLoaded(_) => {}
                     AppEvent::Error(msg) => {
                         self.is_syncing = false;
                         self.is_sending = false;
@@ -949,6 +951,7 @@ impl SnapMailApp {
                                 bcc_addrs: String::new(),
                                 subject: prefix_subject("Re: ", &view.detail.header.subject),
                                 body: demo_body,
+                                attachments: Vec::new(),
                                 updated_ts: Local::now().timestamp(),
                             };
                             self.drafts.insert(msg_id.clone(), demo_draft);
@@ -3836,6 +3839,7 @@ impl SnapMailApp {
                         bcc_addrs: modal.bcc_addrs.clone(),
                         subject: modal.subject.clone(),
                         body: modal.body.clone(),
+                        attachments: Vec::new(),
                         updated_ts: Local::now().timestamp(),
                     };
                     self.send_cmd(AppCommand::SaveDraft(draft));
@@ -3852,6 +3856,7 @@ impl SnapMailApp {
                     bcc_addrs: modal.bcc_addrs.clone(),
                     subject: modal.subject.clone(),
                     body: modal.body.clone(),
+                    attachments: Vec::new(),
                     updated_ts: Local::now().timestamp(),
                 };
                 self.send_cmd(AppCommand::SaveDraft(draft));
@@ -4712,6 +4717,7 @@ mod tests {
                     subject: id.to_string(),
                     from_addr: "a@b.vn".into(),
                     to_addr: "c@d.vn".into(),
+                    cc_addr: None,
                     date_ts: 0,
                     snippet: String::new(),
                     is_read: true,

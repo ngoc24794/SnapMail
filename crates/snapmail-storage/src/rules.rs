@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use rusqlite::{params, OptionalExtension};
 use snapmail_core::{
     new_id, MailError, MailRule, MessageHeader, RuleActions, RuleConditions, RuleMatchMode,
+    SYSTEM_FOLDERS,
 };
 
 use crate::store::{map_sqlite_err, MailStore};
@@ -179,6 +180,20 @@ impl MailStore {
             .into_iter()
             .map(|l| l.id)
             .collect();
+        let mut valid_folders: HashSet<String> =
+            SYSTEM_FOLDERS.iter().map(|s| s.to_string()).collect();
+        {
+            let mut fstmt = self
+                .conn()
+                .prepare("SELECT id FROM folders")
+                .map_err(map_sqlite_err)?;
+            let frows = fstmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(map_sqlite_err)?;
+            for f in frows {
+                valid_folders.insert(f.map_err(map_sqlite_err)?);
+            }
+        }
 
         let mut modified = false;
         for rule in rules.into_iter().filter(|r| r.enabled) {
@@ -188,7 +203,7 @@ impl MailStore {
 
             if let Some(ref target_folder) = rule.actions.move_to_folder {
                 let target = target_folder.trim();
-                if !target.is_empty() && header.folder != target {
+                if !target.is_empty() && valid_folders.contains(target) && header.folder != target {
                     self.move_to_folder(&header.id, target)?;
                     header.folder = target.to_string();
                     modified = true;
@@ -252,7 +267,7 @@ impl MailStore {
             .conn()
             .query_row(
                 "SELECT id, account_id, remote_uid, subject, sender, date_ts, snippet, is_read, has_attachments,
-                        message_id_header, in_reply_to, references_header, folder, is_starred, to_addr
+                        message_id_header, in_reply_to, references_header, folder, is_starred, to_addr, cc_addr
                  FROM messages WHERE id = ?1",
                 params![message_id],
                 crate::store::row_to_header,

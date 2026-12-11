@@ -183,6 +183,8 @@ pub struct MessageHeader {
     pub subject: String,
     pub from_addr: String,
     pub to_addr: String,
+    #[serde(default)]
+    pub cc_addr: Option<String>,
     pub date_ts: i64,
     pub snippet: String,
     pub is_read: bool,
@@ -256,5 +258,7 @@ pub struct Draft {
     pub bcc_addrs: String,
     pub subject: String,
     pub body: String,
+    #[serde(default)]
+    pub attachments: Vec<String>,
     pub updated_ts: i64,
 }

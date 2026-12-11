@@ -536,7 +536,7 @@ async fn run_worker(
                 ),
                 Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
             },
-            AppCommand::EmptyTrash => match store.empty_trash() {
+            AppCommand::EmptyTrash => match store.empty_trash(Some(&active_account.id)) {
                 Ok(deleted) => {
                     emit(&event_tx, &waker, AppEvent::TrashEmptied(deleted));
                     emit_messages_and_counts(
@@ -653,6 +653,11 @@ async fn run_worker(
                 }
                 Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
             },
+            AppCommand::SaveAppSetting { key, value } => {
+                if let Err(e) = store.set_app_setting(&key, &value) {
+                    emit(&event_tx, &waker, AppEvent::Error(e.to_string()));
+                }
+            }
         }
     }
 }

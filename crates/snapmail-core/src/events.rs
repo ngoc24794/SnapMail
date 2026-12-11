@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,10 @@ pub enum AppCommand {
         message_id: String,
         attachment_index: usize,
     },
+    SaveAppSetting {
+        key: String,
+        value: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,5 +120,6 @@ pub enum AppEvent {
         filename: String,
         path: String,
     },
+    AppSettingsLoaded(HashMap<String, String>),
     Error(String),
 }

@@ -12,6 +12,15 @@ sha2.workspace = true
 snapmail-core.workspace = true
 snapmail-mime.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { workspace = true, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { workspace = true, features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, features = ["sync-secret-service", "crypto-rust"] }
+
 [dev-dependencies]
 async-trait.workspace = true
 tempfile.workspace = true

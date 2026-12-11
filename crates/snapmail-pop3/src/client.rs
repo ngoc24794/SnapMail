@@ -1,6 +1,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rustls::pki_types::ServerName;
@@ -12,7 +13,9 @@ use tokio_rustls::TlsConnector;
 use snapmail_core::{IncomingProvider, MailError, ProtocolCapabilities};
 
 use crate::config::{default_tls_config, Pop3Config, Pop3Security, Pop3TlsBackend};
-use crate::protocol::{parse_uidl_response, Pop3Transport};
+use crate::protocol::{parse_uidl_response, Pop3Transport, POP3_CMD_TIMEOUT};
+
+const POP3_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
@@ -103,6 +106,9 @@ impl Pop3Client {
         &mut self,
         mut transport: Pop3Transport<Box<dyn AsyncStream>>,
     ) -> Result<(), MailError> {
+        validate_no_crlf("USER", &self.config.username)?;
+        validate_no_crlf("PASS", &self.config.password)?;
+
         transport
             .send_command(&format!("USER {}", self.config.username))
             .await
@@ -134,15 +140,25 @@ async fn open_tcp_and_negotiate_stls(
     security: Pop3Security,
 ) -> Result<TcpStream, MailError> {
     let addr = format!("{host}:{port}");
-    let mut tcp = TcpStream::connect(&addr)
+    let mut tcp = tokio::time::timeout(POP3_CONNECT_TIMEOUT, TcpStream::connect(&addr))
         .await
+        .map_err(|_| MailError::Connection(format!("{addr}: connection timed out")))?
         .map_err(|e| MailError::Connection(format!("{addr}: {e}")))?;
 
     if security == Pop3Security::StartTls {
-        read_unbuffered_status_line(&mut tcp).await?;
-        tcp.write_all(b"STLS\r\n").await?;
-        tcp.flush().await?;
-        read_unbuffered_status_line(&mut tcp).await?;
+        tokio::time::timeout(POP3_CMD_TIMEOUT, read_unbuffered_status_line(&mut tcp))
+            .await
+            .map_err(|_| MailError::Protocol("POP3 greeting timed out".into()))??;
+        tokio::time::timeout(POP3_CMD_TIMEOUT, async {
+            tcp.write_all(b"STLS\r\n").await?;
+            tcp.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|_| MailError::Protocol("POP3 STLS write timed out".into()))??;
+        tokio::time::timeout(POP3_CMD_TIMEOUT, read_unbuffered_status_line(&mut tcp))
+            .await
+            .map_err(|_| MailError::Protocol("POP3 STLS response timed out".into()))??;
     }
 
     Ok(tcp)
@@ -164,9 +180,9 @@ async fn open_tcp_and_negotiate_stls(
             self.config.security,
         )
         .await?;
-        let tls_stream = connector
-            .connect(server_name, tcp)
+        let tls_stream = tokio::time::timeout(POP3_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
             .await
+            .map_err(|_| MailError::Tls("POP3 TLS handshake timed out".into()))?
             .map_err(|e| MailError::Tls(e.to_string()))?;
 
         let mut transport =
@@ -195,9 +211,9 @@ async fn open_tcp_and_negotiate_stls(
             self.config.security,
         )
         .await?;
-        let tls_stream = connector
-            .connect(&self.config.host, tcp)
+        let tls_stream = tokio::time::timeout(POP3_CONNECT_TIMEOUT, connector.connect(&self.config.host, tcp))
             .await
+            .map_err(|_| MailError::Tls("POP3 TLS handshake timed out".into()))?
             .map_err(|e| MailError::Tls(e.to_string()))?;
 
         let mut transport =
@@ -324,4 +340,41 @@ pub async fn test_connection(config: &Pop3Config) -> Result<String, MailError> {
         (Pop3Security::ImplicitTls, _) => "POP3S",
     };
     Ok(format!("POP3 Connected ({sec_label} · {})", config.port))
+}
+
+fn validate_no_crlf(label: &str, value: &str) -> Result<(), MailError> {
+    if value.contains('\r') || value.contains('\n') {
+        return Err(MailError::Protocol(format!(
+            "{label} contains forbidden CR/LF characters"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn rejects_crlf_in_pop3_user_and_pass() {
+        let mut cfg = Pop3Config::new("localhost", "user\r\nDELE 1", "pass");
+        let mut client = Pop3Client::new(cfg.clone());
+        let (client_stream, mut server_stream) = duplex(1024);
+        tokio::spawn(async move {
+            let _ = server_stream.write_all(b"+OK ready\r\n").await;
+        });
+        let err = client.connect_stream(client_stream).await.expect_err("must reject USER CRLF");
+        assert!(matches!(err, MailError::Protocol(_)));
+
+        cfg.username = "user".into();
+        cfg.password = "pass\nQUIT".into();
+        let mut client2 = Pop3Client::new(cfg);
+        let (client_stream2, mut server_stream2) = duplex(1024);
+        tokio::spawn(async move {
+            let _ = server_stream2.write_all(b"+OK ready\r\n").await;
+        });
+        let err2 = client2.connect_stream(client_stream2).await.expect_err("must reject PASS CRLF");
+        assert!(matches!(err2, MailError::Protocol(_)));
+    }
 }

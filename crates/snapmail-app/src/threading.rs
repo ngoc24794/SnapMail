@@ -348,6 +348,7 @@ mod tests {
             subject: subject.to_string(),
             from_addr: "a@b.vn".to_string(),
             to_addr: "c@d.vn".to_string(),
+            cc_addr: None,
             date_ts,
             snippet: String::new(),
             is_read,

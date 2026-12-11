@@ -261,6 +261,7 @@ fn drafts_crud_and_cascade_delete() {
         bcc_addrs: String::new(),
         subject: "Nháp tiếng Việt".to_string(),
         body: "Nội dung nháp".to_string(),
+        attachments: vec!["C:\\tmp\\a.pdf".to_string()],
         updated_ts: 1000,
     };
 
@@ -270,6 +271,7 @@ fn drafts_crud_and_cascade_delete() {
     let listed = store.list_drafts(Some(&acc.id)).expect("list drafts");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].subject, "Nháp tiếng Việt");
+    assert_eq!(listed[0].attachments, vec!["C:\\tmp\\a.pdf"]);
 
     // Update existing draft
     let mut updated = saved.clone();
@@ -450,7 +452,7 @@ fn folders_labels_and_local_mail_actions() {
         .expect("trash folder");
     assert_eq!(trashed.len(), 1);
 
-    let emptied = store.empty_trash().expect("empty trash");
+    let emptied = store.empty_trash(Some(&acc.id)).expect("empty trash");
     assert_eq!(emptied, 1);
     assert!(store.get_message_header(&m2.id).unwrap().is_none());
 
@@ -733,4 +735,167 @@ fn migration_backfills_to_addr_from_eml_blob() {
         .expect("list sent");
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].to_addr, "backfilled@partner.vn");
+}
+
+#[test]
+fn app_settings_round_trip() {
+    let (_dir, store) = open_temp_store();
+    assert_eq!(store.get_app_setting("theme").unwrap(), None);
+    store.set_app_setting("theme", "dark").unwrap();
+    store.set_app_setting("lang", "vi").unwrap();
+    store.set_app_setting("theme", "light").unwrap();
+
+    assert_eq!(store.get_app_setting("theme").unwrap().as_deref(), Some("light"));
+    let all = store.list_app_settings().unwrap();
+    assert_eq!(all.get("theme").map(String::as_str), Some("light"));
+    assert_eq!(all.get("lang").map(String::as_str), Some("vi"));
+}
+
+#[test]
+fn delete_folder_cleans_up_mail_rules_and_skips_dangling_targets() {
+    let (_dir, store) = open_temp_store();
+    let acc = store
+        .upsert_account("rules@example.vn", "pop3s", "mail.example.vn", 995)
+        .expect("account");
+    let custom = store.create_folder("Clients").expect("create folder");
+
+    let rule = snapmail_core::MailRule {
+        id: String::new(),
+        name: "Move clients".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: snapmail_core::RuleMatchMode::Any,
+        conditions: snapmail_core::RuleConditions {
+            sender_list: vec!["@client.com".into()],
+            ..Default::default()
+        },
+        actions: snapmail_core::RuleActions {
+            move_to_folder: Some(custom.id.clone()),
+            star: true,
+            ..Default::default()
+        },
+        stop_processing: false,
+    };
+    let saved_rule = store.save_rule(&rule).expect("save rule");
+    assert_eq!(
+        saved_rule.actions.move_to_folder.as_deref(),
+        Some(custom.id.as_str())
+    );
+
+    store.delete_folder(&custom.id).expect("delete folder");
+    let rules = store.list_rules().expect("list rules");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].actions.move_to_folder, None);
+
+    // Even if a rule somehow still has a nonexistent folder ID, apply_rules_to_message skips the move.
+    let mut dangling_rule = rules[0].clone();
+    dangling_rule.actions.move_to_folder = Some("nonexistent-folder-id".into());
+    store.save_rule(&dangling_rule).expect("save dangling");
+
+    let raw = b"From: vip@client.com\r\nTo: rules@example.vn\r\nSubject: Hello\r\n\r\nHi\r\n";
+    let msg = store
+        .save_raw_message(&acc.id, "u-rule-1", raw)
+        .expect("save_raw_message")
+        .expect("inserted");
+    let modified = store.apply_rules_to_message(&msg.id).expect("apply rules");
+    assert!(modified, "star action should still apply");
+    let after = store.get_message_header(&msg.id).unwrap().unwrap();
+    assert_eq!(after.folder, snapmail_core::FOLDER_INBOX);
+    assert!(after.is_starred);
+}
+
+#[test]
+fn cc_addr_persisted_and_loaded() {
+    let (_dir, store) = open_temp_store();
+    let acc = store
+        .upsert_account("cc@example.vn", "pop3s", "mail.example.vn", 995)
+        .expect("account");
+    let raw = b"From: a@example.com\r\nTo: cc@example.vn\r\nCc: bob@example.com, carol@example.com\r\nSubject: CC\r\n\r\nHi\r\n";
+    let inserted = store
+        .save_raw_message(&acc.id, "u-cc-1", raw)
+        .expect("save_raw_message")
+        .expect("header");
+    let cc = inserted.cc_addr.expect("cc_addr on insert");
+    assert!(cc.contains("bob@example.com"));
+    assert!(cc.contains("carol@example.com"));
+
+    let listed = store.list_messages(&MessageFilter::default()).unwrap();
+    assert_eq!(listed[0].cc_addr.as_deref(), Some(cc.as_str()));
+
+    let detail = store.get_message_detail(&inserted.id).unwrap();
+    assert_eq!(detail.header.cc_addr.as_deref(), Some(cc.as_str()));
+}
+
+#[test]
+fn empty_trash_is_account_scoped_and_gcs_unreferenced_blobs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("snapmail.db");
+    let blobs_root = dir.path().join("blobs");
+    let store = MailStore::open(&db_path, &blobs_root).expect("open");
+
+    let acc1 = store
+        .upsert_account("one@example.vn", "pop3s", "mail.example.vn", 995)
+        .expect("acc1");
+    let acc2 = store
+        .upsert_account("two@example.vn", "pop3s", "mail.example.vn", 995)
+        .expect("acc2");
+
+    let shared_raw = b"From: x@example.com\r\nTo: all@example.vn\r\nSubject: Shared\r\n\r\nShared body\r\n";
+    let unique_raw = b"From: y@example.com\r\nTo: one@example.vn\r\nSubject: Unique\r\n\r\nUnique body\r\n";
+
+    let m1_shared = store.save_raw_message(&acc1.id, "u1", shared_raw).unwrap().unwrap();
+    let m1_unique = store.save_raw_message(&acc1.id, "u2", unique_raw).unwrap().unwrap();
+    let m2_shared = store.save_raw_message(&acc2.id, "u1", shared_raw).unwrap().unwrap();
+
+    let shared_sha = snapmail_storage::compute_sha256_hex(shared_raw);
+    let unique_sha = snapmail_storage::compute_sha256_hex(unique_raw);
+    let shared_blob = blobs_root.join(&shared_sha[..2]).join(format!("{shared_sha}.eml"));
+    let unique_blob = blobs_root.join(&unique_sha[..2]).join(format!("{unique_sha}.eml"));
+    assert!(shared_blob.exists());
+    assert!(unique_blob.exists());
+
+    store.move_to_folder(&m1_shared.id, snapmail_core::FOLDER_TRASH).unwrap();
+    store.move_to_folder(&m1_unique.id, snapmail_core::FOLDER_TRASH).unwrap();
+    store.move_to_folder(&m2_shared.id, snapmail_core::FOLDER_TRASH).unwrap();
+
+    // Empty trash only for acc1
+    let emptied = store.empty_trash(Some(&acc1.id)).unwrap();
+    assert_eq!(emptied, 2);
+    assert!(store.get_message_header(&m2_shared.id).unwrap().is_some(), "acc2 trash must remain");
+    assert!(!unique_blob.exists(), "unreferenced unique blob must be GC'd");
+    assert!(shared_blob.exists(), "shared blob still referenced by acc2 must be preserved");
+
+    // Delete acc2's message permanently -> shared blob should now be GC'd
+    store.delete_message_permanently(&m2_shared.id).unwrap();
+    assert!(!shared_blob.exists(), "shared blob must be GC'd once last ref is removed");
+}
+
+#[test]
+fn keyring_uses_real_os_persistence_and_account_id_fallback() {
+    #[cfg(target_os = "windows")]
+    {
+        assert!(
+            !matches!(
+                keyring::default::default_credential_builder().persistence(),
+                keyring::credential::CredentialPersistence::EntryOnly
+            ),
+            "keyring must not use ephemeral mock backend on Windows"
+        );
+    }
+
+    let test_id = snapmail_core::new_id();
+    let test_email = format!("test-{test_id}@example.com");
+    snapmail_storage::store_keyring_password_for_account(&test_id, "pop3", "secret-123")
+        .expect("store by account_id");
+    let loaded = snapmail_storage::load_keyring_password_for_account(
+        &test_id,
+        Some(&test_email),
+        "pop3",
+    );
+    assert_eq!(loaded.as_deref(), Some("secret-123"));
+
+    // Cleanup test credential
+    if let Ok(entry) = keyring::Entry::new("snapmail", &format!("acct:{test_id}:pop3")) {
+        let _ = entry.delete_credential();
+    }
 }
