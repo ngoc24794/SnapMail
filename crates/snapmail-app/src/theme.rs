@@ -20,10 +20,18 @@ pub const XXL: f32 = 32.0;
 pub const RADIUS_SM: f32 = 4.0;
 pub const RADIUS_DEFAULT: f32 = 6.0;
 pub const RADIUS_MD: f32 = 8.0;
+#[allow(dead_code)]
+pub const RADIUS_LG: f32 = 12.0;
+#[allow(dead_code)]
+pub const RADIUS_XL: f32 = 16.0;
 pub const RADIUS_FULL: f32 = 9999.0;
 
-pub const SIDEBAR_WIDTH: f32 = 220.0;
+pub const SIDEBAR_WIDTH: f32 = 230.0;
 pub const LIST_PANE_WIDTH: f32 = 360.0;
+#[allow(dead_code)]
+pub const TITLEBAR_HEIGHT: f32 = 44.0;
+#[allow(dead_code)]
+pub const WORKSPACE_GAP: f32 = 12.0;
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1440.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 900.0;
 
@@ -59,6 +67,7 @@ pub fn parse_hex_color(hex: &str) -> Color {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
 pub struct Theme {
     pub is_dark: bool,
     pub primary: Color,
@@ -74,6 +83,47 @@ pub struct Theme {
     pub outline: Color,
     pub outline_strong: Color,
     pub error: Color,
+    pub backdrop: Color,
+    pub glass_titlebar: Color,
+    pub glass_sidebar: Color,
+    pub glass_list_pane: Color,
+    pub glass_reading: Color,
+    pub glass_pill: Color,
+    pub glass_search: Color,
+    pub glass_border: Color,
+    pub glass_border_subtle: Color,
+    pub nav_active_bg: Color,
+    pub nav_active_border: Color,
+    pub nav_hover_bg: Color,
+    pub card_idle_bg: Color,
+    pub card_idle_border: Color,
+    pub card_hover_bg: Color,
+    pub card_selected_bg: Color,
+    pub card_selected_border: Color,
+    pub toolbar_bg: Color,
+    pub toolbar_btn_elevated: Color,
+    pub compose_btn_bg: Color,
+    pub compose_btn_hover: Color,
+    pub compose_kbd_bg: Color,
+    pub scrim: Color,
+    pub modal_surface: Color,
+    pub modal_sidebar: Color,
+    pub modal_card_bg: Color,
+    pub modal_border: Color,
+    pub success_dot: Color,
+    pub danger_text: Color,
+    pub danger_hover_bg: Color,
+    pub traffic_red: Color,
+    pub traffic_yellow: Color,
+    pub traffic_green: Color,
+    pub badge_pdf_bg: Color,
+    pub badge_pdf_fg: Color,
+    pub badge_xls_bg: Color,
+    pub badge_xls_fg: Color,
+    pub badge_doc_bg: Color,
+    pub badge_doc_fg: Color,
+    pub badge_generic_bg: Color,
+    pub badge_generic_fg: Color,
 }
 
 impl Theme {
@@ -93,6 +143,47 @@ impl Theme {
             outline: Color::hex(0xE2E8F0),
             outline_strong: Color::hex(0xCBD5E1),
             error: Color::hex(0xBA1A1A),
+            backdrop: Color::hex(0xE8EEFF),
+            glass_titlebar: Color::hex(0xFFFFFF).alpha(0.62),
+            glass_sidebar: Color::hex(0xFFFFFF).alpha(0.64),
+            glass_list_pane: Color::hex(0xFFFFFF).alpha(0.78),
+            glass_reading: Color::hex(0xFFFFFF).alpha(0.92),
+            glass_pill: Color::hex(0xFFFFFF).alpha(0.90),
+            glass_search: Color::hex(0xFFFFFF).alpha(0.90),
+            glass_border: Color::hex(0xCBD5E1).alpha(0.65),
+            glass_border_subtle: Color::hex(0xCBD5E1).alpha(0.55),
+            nav_active_bg: Color::hex(0xFFFFFF).alpha(0.94),
+            nav_active_border: Color::hex(0xCBD5E1).alpha(0.65),
+            nav_hover_bg: Color::hex(0xFFFFFF).alpha(0.55),
+            card_idle_bg: Color::hex(0xFFFFFF).alpha(0.76),
+            card_idle_border: Color::hex(0xCBD5E1).alpha(0.45),
+            card_hover_bg: Color::hex(0xFFFFFF).alpha(0.85),
+            card_selected_bg: Color::hex(0x4F46E5).alpha(0.11),
+            card_selected_border: Color::hex(0x6366F1),
+            toolbar_bg: Color::hex(0xF1F5F9).alpha(0.78),
+            toolbar_btn_elevated: Color::hex(0xFFFFFF),
+            compose_btn_bg: Color::hex(0x5650EB),
+            compose_btn_hover: Color::hex(0x4338CA),
+            compose_kbd_bg: Color::hex(0x4338CA),
+            scrim: Color::hex(0x0F172A).alpha(95.0 / 255.0),
+            modal_surface: Color::hex(0xFAFBFF),
+            modal_sidebar: Color::hex(0xF1F5FF),
+            modal_card_bg: Color::hex(0xFFFFFF),
+            modal_border: Color::hex(0xD6DFF5),
+            success_dot: Color::hex(0x10B981),
+            danger_text: Color::hex(0xBE123C),
+            danger_hover_bg: Color::hex(0xFFF1F2),
+            traffic_red: Color::hex(0xFF5F56),
+            traffic_yellow: Color::hex(0xFFBD2E),
+            traffic_green: Color::hex(0x27C93F),
+            badge_pdf_bg: Color::hex(0xFFE4E6),
+            badge_pdf_fg: Color::hex(0xBE123C),
+            badge_xls_bg: Color::hex(0xD1FAE5),
+            badge_xls_fg: Color::hex(0x047857),
+            badge_doc_bg: Color::hex(0xDBEAFE),
+            badge_doc_fg: Color::hex(0x1D4ED8),
+            badge_generic_bg: Color::hex(0xEEF2FF),
+            badge_generic_fg: Color::hex(0x4338CA),
         }
     }
 
@@ -100,7 +191,7 @@ impl Theme {
         Self {
             is_dark: true,
             primary: Color::hex(0x6366F1),
-            on_primary: Color::hex(0x070707),
+            on_primary: Color::hex(0xFFFFFF),
             primary_hover: Color::hex(0x4F46E5),
             primary_tint: Color::hex(0x1E1B4B),
             on_primary_tint: Color::hex(0xE0E7FF),
@@ -112,6 +203,62 @@ impl Theme {
             outline: Color::hex(0x1E293B),
             outline_strong: Color::hex(0x334155),
             error: Color::hex(0xBA1A1A),
+            backdrop: Color::hex(0x070B14),
+            glass_titlebar: Color::hex(0x0F172A).alpha(0.72),
+            glass_sidebar: Color::hex(0x0F172A).alpha(0.70),
+            glass_list_pane: Color::hex(0x0F172A).alpha(0.78),
+            glass_reading: Color::hex(0x0F172A).alpha(0.89),
+            glass_pill: Color::hex(0x1E293B).alpha(0.58),
+            glass_search: Color::hex(0x020617).alpha(0.48),
+            glass_border: Color::hex(0xFFFFFF).alpha(0.10),
+            glass_border_subtle: Color::hex(0xFFFFFF).alpha(0.08),
+            nav_active_bg: Color::hex(0x6366F1).alpha(0.20),
+            nav_active_border: Color::hex(0x818CF8).alpha(0.38),
+            nav_hover_bg: Color::hex(0x1E293B).alpha(0.55),
+            card_idle_bg: Color::hex(0x1E293B).alpha(0.45),
+            card_idle_border: Color::hex(0xFFFFFF).alpha(0.07),
+            card_hover_bg: Color::hex(0x1E293B).alpha(0.65),
+            card_selected_bg: Color::hex(0x4F46E5).alpha(0.22),
+            card_selected_border: Color::hex(0x818CF8).alpha(0.55),
+            toolbar_bg: Color::hex(0x0F172A).alpha(0.55),
+            toolbar_btn_elevated: Color::hex(0x1E293B).alpha(0.92),
+            compose_btn_bg: Color::hex(0x5B55EE),
+            compose_btn_hover: Color::hex(0x4F46E5),
+            compose_kbd_bg: Color::hex(0x4338CA),
+            scrim: Color::hex(0x020617).alpha(175.0 / 255.0),
+            modal_surface: Color::hex(0x111A2E),
+            modal_sidebar: Color::hex(0x0D1426),
+            modal_card_bg: Color::hex(0x162138),
+            modal_border: Color::hex(0x2A3856),
+            success_dot: Color::hex(0x34D399),
+            danger_text: Color::hex(0xF87171),
+            danger_hover_bg: Color::hex(0x2D1924),
+            traffic_red: Color::hex(0xFF5F56),
+            traffic_yellow: Color::hex(0xFFBD2E),
+            traffic_green: Color::hex(0x27C93F),
+            badge_pdf_bg: Color::hex(0x3B1A26),
+            badge_pdf_fg: Color::hex(0xFDA4AF),
+            badge_xls_bg: Color::hex(0x11322A),
+            badge_xls_fg: Color::hex(0x6EE7B7),
+            badge_doc_bg: Color::hex(0x172947),
+            badge_doc_fg: Color::hex(0x93C5FD),
+            badge_generic_bg: Color::hex(0x1F244D),
+            badge_generic_fg: Color::hex(0xA5B4FC),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn label_pill_colors(&self, base: Color) -> (Color, Color, Color) {
+        if self.is_dark {
+            (
+                self.glass_reading.mix(base, 0.24),
+                base.mix(Color::hex(0xF8FAFC), 0.55),
+                base.mix(self.glass_border, 0.40),
+            )
+        } else {
+            let (bg, fg) = self.label_tint(base);
+            let border = bg.mix(base, 0.28);
+            (bg, fg, border)
         }
     }
 
