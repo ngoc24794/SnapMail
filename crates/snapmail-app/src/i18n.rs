@@ -434,3 +434,137 @@ pub(crate) fn signatures_rich_badge(lang: Lang) -> &'static str {
 pub(crate) fn signatures_detach_tooltip(lang: Lang) -> &'static str {
     tr(lang, "Remove signature from this email", "Gỡ chữ ký khỏi thư này")
 }
+
+pub(crate) fn rules_criteria_heading(lang: Lang) -> &'static str {
+    tr(lang, "Matches messages with...", "Khớp thư có...")
+}
+
+pub(crate) fn rules_from_label(lang: Lang) -> &'static str {
+    tr(lang, "From", "Từ (From)")
+}
+
+pub(crate) fn rules_from_placeholder(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "alice@company.com, @domain.com (comma or newline)",
+        "alice@company.com, @domain.com (cách nhau bởi dấu phẩy hoặc xuống dòng)",
+    )
+}
+
+pub(crate) fn rules_to_label(lang: Lang) -> &'static str {
+    tr(lang, "To / Cc", "Đến / Cc")
+}
+
+pub(crate) fn rules_to_placeholder(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "team@company.com, @lists.org",
+        "team@company.com, @lists.org",
+    )
+}
+
+pub(crate) fn rules_subject_label(lang: Lang) -> &'static str {
+    tr(lang, "Subject", "Tiêu đề")
+}
+
+pub(crate) fn rules_subject_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "Invoice, Weekly Report", "Hóa đơn, Báo cáo tuần")
+}
+
+pub(crate) fn rules_has_words_label(lang: Lang) -> &'static str {
+    tr(lang, "Has the words", "Có các từ")
+}
+
+pub(crate) fn rules_has_words_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "urgent, contract, renewal", "khẩn cấp, hợp đồng, gia hạn")
+}
+
+pub(crate) fn rules_doesnt_have_label(lang: Lang) -> &'static str {
+    tr(lang, "Doesn't have", "Không chứa")
+}
+
+pub(crate) fn rules_doesnt_have_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "newsletter, unsubscribe", "quảng cáo, hủy đăng ký")
+}
+
+pub(crate) fn rules_has_attachment_label(lang: Lang) -> &'static str {
+    tr(lang, "Has attachment", "Có tệp đính kèm")
+}
+
+pub(crate) fn rules_larger_than_kb(lang: Lang) -> &'static str {
+    tr(lang, "Larger than (KB)", "Lớn hơn (KB)")
+}
+
+pub(crate) fn rules_smaller_than_kb(lang: Lang) -> &'static str {
+    tr(lang, "Smaller than (KB)", "Nhỏ hơn (KB)")
+}
+
+pub(crate) fn rules_match_all_label(lang: Lang) -> &'static str {
+    tr(lang, "Match ALL (Gmail default)", "Khớp TẤT CẢ (mặc định)")
+}
+
+pub(crate) fn rules_match_any_label(lang: Lang) -> &'static str {
+    tr(lang, "Match ANY", "Khớp BẤT KỲ")
+}
+
+pub(crate) fn rules_actions_heading(lang: Lang) -> &'static str {
+    tr(lang, "When a message matches...", "Khi thư khớp điều kiện...")
+}
+
+pub(crate) fn rules_skip_inbox_label(lang: Lang) -> &'static str {
+    tr(lang, "Skip the Inbox (Archive it)", "Bỏ qua Hộp thư đến (Lưu trữ)")
+}
+
+pub(crate) fn rules_mark_read_label(lang: Lang) -> &'static str {
+    tr(lang, "Mark as read", "Đánh dấu đã đọc")
+}
+
+pub(crate) fn rules_star_label(lang: Lang) -> &'static str {
+    tr(lang, "Star it", "Gắn dấu sao")
+}
+
+pub(crate) fn rules_move_to_trash_label(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Delete it (Move to local Trash — POP3 DELE is never sent)",
+        "Xóa (Chuyển vào Thùng rác cục bộ — không bao giờ gửi POP3 DELE)",
+    )
+}
+
+pub(crate) fn rules_stop_processing_label(lang: Lang) -> &'static str {
+    tr(lang, "Stop processing more rules", "Dừng xử lý các quy tắc sau")
+}
+
+pub(crate) fn rules_preview_btn(lang: Lang) -> &'static str {
+    tr(lang, "Preview Matches", "Xem trước thư khớp")
+}
+
+pub(crate) fn rules_preview_count(lang: Lang, count: usize) -> String {
+    match lang {
+        Lang::En => {
+            if count == 0 {
+                "No matching emails found".to_string()
+            } else if count == 1 {
+                "Matches 1 existing email".to_string()
+            } else {
+                format!("Matches {count} existing emails")
+            }
+        }
+        Lang::Vi => {
+            if count == 0 {
+                "Không tìm thấy thư nào khớp".to_string()
+            } else {
+                format!("Khớp {count} thư hiện có")
+            }
+        }
+    }
+}
+
+pub(crate) fn rules_apply_on_save_label(lang: Lang, preview_count: Option<usize>) -> String {
+    match (lang, preview_count) {
+        (Lang::En, Some(n)) if n > 0 => format!("Apply to matching emails ({n})"),
+        (Lang::En, _) => "Apply to matching emails".to_string(),
+        (Lang::Vi, Some(n)) if n > 0 => format!("Áp dụng cho thư khớp ({n})"),
+        (Lang::Vi, _) => "Áp dụng cho thư khớp".to_string(),
+    }
+}

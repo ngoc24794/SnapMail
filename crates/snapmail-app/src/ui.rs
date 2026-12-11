@@ -283,6 +283,7 @@ pub struct SnapMailApp {
     pending_toasts: Vec<String>,
     pub(crate) pending_open_settings: Option<u8>,
     pub(crate) pending_rule_for_sender: Option<String>,
+    pending_apply_rule_id: Option<String>,
     rules: Vec<MailRule>,
     signatures: Vec<EmailSignature>,
     contacts: Vec<Contact>,
@@ -394,6 +395,7 @@ impl SnapMailApp {
             pending_toasts: Vec::new(),
             pending_open_settings,
             pending_rule_for_sender: None,
+            pending_apply_rule_id: None,
             rules: Vec::new(),
             signatures: Vec::new(),
             contacts: Vec::new(),
@@ -1061,6 +1063,14 @@ impl SnapMailApp {
                     AppEvent::RulesLoaded(rules) => {
                         self.rules = rules;
                         self.settings_modal.on_rules_loaded(&self.rules);
+                        if self.settings_modal.is_open
+                            && self.settings_modal.active_tab == SettingsTab::MailRules
+                            && !self.settings_modal.has_rule_preview()
+                        {
+                            if let Some(preview_rule) = self.settings_modal.build_preview_rule() {
+                                self.send_cmd(AppCommand::PreviewRuleMatches(preview_rule));
+                            }
+                        }
                     }
                     AppEvent::DraftsLoaded(list) => {
                         self.drafts.clear();
@@ -1219,8 +1229,18 @@ impl SnapMailApp {
                     }
                     AppEvent::RuleSaved(rule) => {
                         self.settings_modal.on_rule_saved(&rule);
+                        if self.pending_apply_rule_id.as_deref() == Some(rule.id.as_str()) {
+                            self.pending_apply_rule_id = None;
+                            self.send_cmd(AppCommand::RunSingleRule { rule_id: rule.id });
+                        }
                     }
-                    AppEvent::RuleMatchesPreview { .. } => {}
+                    AppEvent::RuleMatchesPreview {
+                        total_count,
+                        samples,
+                    } => {
+                        self.settings_modal
+                            .on_rule_matches_preview(total_count, samples);
+                    }
                     AppEvent::SignaturesLoaded(sigs) => {
                         self.signatures = sigs;
                         self.settings_modal.on_signatures_loaded(&self.signatures);
@@ -4671,6 +4691,9 @@ impl App for SnapMailApp {
             self.send_cmd(AppCommand::LoadRules);
             self.send_cmd(AppCommand::LoadFolders);
             self.send_cmd(AppCommand::LoadLabels);
+            if let Some(preview_rule) = self.settings_modal.build_preview_rule() {
+                self.send_cmd(AppCommand::PreviewRuleMatches(preview_rule));
+            }
         } else if let Some(tab_idx) = self.pending_open_settings.take() {
             let tab = match tab_idx {
                 0 => SettingsTab::Accounts,
@@ -4713,6 +4736,20 @@ impl App for SnapMailApp {
                 }
                 SettingsModalAction::ReorderRules(ids) => {
                     self.send_cmd(AppCommand::ReorderRules(ids));
+                }
+                SettingsModalAction::PreviewRuleMatches(rule) => {
+                    self.send_cmd(AppCommand::PreviewRuleMatches(rule));
+                }
+                SettingsModalAction::SaveRule {
+                    rule,
+                    apply_to_existing,
+                } => {
+                    if apply_to_existing {
+                        self.pending_apply_rule_id = Some(rule.id.clone());
+                    } else {
+                        self.pending_apply_rule_id = None;
+                    }
+                    self.send_cmd(AppCommand::SaveRule(rule));
                 }
             }
         }
