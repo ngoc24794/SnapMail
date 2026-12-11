@@ -267,6 +267,7 @@ pub struct SnapMailApp {
     brand_logo: Option<Bitmap>,
     icons: SoftIcons,
     close_hovered: bool,
+    did_initial_maximize: bool,
 }
 
 impl SnapMailApp {
@@ -358,6 +359,7 @@ impl SnapMailApp {
             brand_logo: load_brand_logo(),
             icons: SoftIcons::load(),
             close_hovered: false,
+            did_initial_maximize: false,
         }
     }
 
@@ -3913,6 +3915,10 @@ impl App for SnapMailApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if !self.did_initial_maximize {
+            self.did_initial_maximize = true;
+            ui.set_window_maximized(true);
+        }
         if self.worker.is_none() {
             self.worker = Some(WorkerHandle::spawn(ui.waker()));
             ui.set_theme(self.theme.to_cpui_theme());
