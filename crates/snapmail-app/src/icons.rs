@@ -20,6 +20,9 @@ pub struct SoftIcons {
     pub gem_rose: Option<Bitmap>,
     pub gem_sky: Option<Bitmap>,
     pub settings: Option<Bitmap>,
+    pub mesh_light: Option<Bitmap>,
+    pub mesh_dark: Option<Bitmap>,
+    pub compose_btn_bg: Option<Bitmap>,
 }
 
 fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
@@ -61,6 +64,9 @@ impl SoftIcons {
             gem_rose: decode_png(include_bytes!("../assets/icons/gem-rose.png")),
             gem_sky: decode_png(include_bytes!("../assets/icons/gem-sky.png")),
             settings: decode_png(include_bytes!("../assets/icons/settings.png")),
+            mesh_light: decode_png(include_bytes!("../assets/mesh-light.png")),
+            mesh_dark: decode_png(include_bytes!("../assets/mesh-dark.png")),
+            compose_btn_bg: decode_png(include_bytes!("../assets/compose-btn-bg.png")),
         }
     }
 

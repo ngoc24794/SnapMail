@@ -1117,8 +1117,8 @@ impl SnapMailApp {
                             Style::row()
                                 .bg(t.glass_pill)
                                 .border(1.0, t.glass_border_subtle)
-                                .rounded(RADIUS_FULL)
-                                .px(8.0)
+                                .rounded(RADIUS_DEFAULT)
+                                .px(7.0)
                                 .py(2.0)
                                 .items_center(),
                         )
@@ -1189,11 +1189,11 @@ impl SnapMailApp {
                     }
                     ui.container(
                         Style::row()
-                            .bg(t.toolbar_bg)
-                            .border(1.0, t.glass_border_subtle)
-                            .rounded(5.0)
+                            .bg(t.glass_pill)
+                            .border(1.0, t.glass_border)
+                            .rounded(4.0)
                             .px(6.0)
-                            .py(1.0)
+                            .py(2.0)
                             .items_center(),
                     )
                     .children(|ui| {
@@ -1403,20 +1403,12 @@ impl SnapMailApp {
                 .bg(t.glass_sidebar)
                 .border(1.0, t.glass_border)
                 .rounded(RADIUS_XL)
-                .p(1.0)
+                .p(MD)
+                .pb(16.0)
+                .gap(SM)
                 .overflow_hidden(),
         )
         .children(|ui| {
-            ui.container(
-                Style::column()
-                    .fill()
-                    .bg(t.glass_sidebar)
-                    .rounded(RADIUS_XL - 1.0)
-                    .p(MD)
-                    .gap(SM)
-                    .overflow_hidden(),
-            )
-            .children(|ui| {
                 // Luminous Indigo + Compose button
                 let compose_label = match self.lang {
                     Lang::En => "Compose",
@@ -1429,38 +1421,51 @@ impl SnapMailApp {
                             .h(40.0)
                             .rounded(RADIUS_LG)
                             .bg(t.compose_btn_bg)
-                            .px(12.0)
-                            .items_center()
-                            .justify_between(),
+                            .overflow_hidden(),
                     )
                     .hover(|s| s.bg(t.compose_btn_hover))
                     .children_with_response(|ui| {
-                        ui.row().items_center().gap(SM).children(|ui| {
-                            if let Some(bmp) = self.icons.compose_plus.as_ref() {
-                                ui.image(bmp).size(20.0, 20.0).alt("Compose");
-                            } else {
-                                ui.icon(IconName::Plus)
-                                    .size(16)
-                                    .text_color(Color::hex(0xFFFFFF));
+                        ui.stack().fill().children(|ui| {
+                            if let Some(bg_bmp) = self.icons.compose_btn_bg.as_ref() {
+                                ui.image(bg_bmp).size(SIDEBAR_WIDTH - 24.0, 40.0);
                             }
-                            ui.text(compose_label)
-                                .text_size(13.0)
-                                .font_semibold()
-                                .text_color(Color::hex(0xFFFFFF));
-                        });
-                        ui.container(
-                            Style::row()
-                                .bg(t.compose_kbd_bg)
-                                .rounded(6.0)
-                                .px(6.0)
-                                .py(2.0)
-                                .items_center(),
-                        )
-                        .children(|ui| {
-                            ui.text("Ctrl+N")
-                                .text_size(10.0)
-                                .mono()
-                                .text_color(Color::hex(0xFFFFFF));
+                            ui.container(
+                                Style::row()
+                                    .fill()
+                                    .px(12.0)
+                                    .items_center()
+                                    .justify_between(),
+                            )
+                            .children(|ui| {
+                                ui.row().items_center().gap(SM).children(|ui| {
+                                    if let Some(bmp) = self.icons.compose_plus.as_ref() {
+                                        ui.image(bmp).size(20.0, 20.0).alt("Compose");
+                                    } else {
+                                        ui.icon(IconName::Plus)
+                                            .size(16)
+                                            .text_color(Color::hex(0xFFFFFF));
+                                    }
+                                    ui.text(compose_label)
+                                        .text_size(13.0)
+                                        .font_semibold()
+                                        .text_color(Color::hex(0xFFFFFF));
+                                });
+                                ui.container(
+                                    Style::row()
+                                        .bg(t.compose_kbd_bg)
+                                        .border(1.0, Color::hex(0xFFFFFF).alpha(0.22))
+                                        .rounded(RADIUS_SM)
+                                        .px(6.0)
+                                        .py(2.0)
+                                        .items_center(),
+                                )
+                                .children(|ui| {
+                                    ui.text("Ctrl+N")
+                                        .text_size(10.0)
+                                        .mono()
+                                        .text_color(Color::hex(0xFFFFFF));
+                                });
+                            });
                         });
                     });
                 if compose_resp.clicked() {
@@ -1861,7 +1866,6 @@ impl SnapMailApp {
                 if settings_resp.clicked() {
                     open_settings = true;
                 }
-            });
         });
 
         if open_compose {
@@ -1890,7 +1894,6 @@ impl SnapMailApp {
         let mut next_pill: Option<ListFilterPill> = None;
         let mut do_empty_trash = false;
         let mut open_draft: Option<Draft> = None;
-        let mut toggle_star: Option<(String, bool)> = None;
 
         ui.container(
             Style::column()
@@ -1899,20 +1902,11 @@ impl SnapMailApp {
                 .bg(t.glass_list_pane)
                 .border(1.0, t.glass_border)
                 .rounded(RADIUS_XL)
-                .p(1.0)
+                .p(MD)
+                .gap(SM)
                 .overflow_hidden(),
         )
         .children(|ui| {
-            ui.container(
-                Style::column()
-                    .fill()
-                    .bg(t.glass_list_pane)
-                    .rounded(RADIUS_XL - 1.0)
-                    .p(MD)
-                    .gap(SM)
-                    .overflow_hidden(),
-            )
-            .children(|ui| {
                 // Header row: active folder title + count + Empty Trash button
                 let visible_indices = self.visible_message_indices();
                 let item_count = if is_drafts_view {
@@ -1961,13 +1955,18 @@ impl SnapMailApp {
 
                 // Segmented Frosted Pill Filter Bar (All | Unread | Attachments)
                 if !is_drafts_view {
+                    let tray_bg = if t.is_dark {
+                        t.glass_search
+                    } else {
+                        Color::hex(0xFFFFFF).alpha(0.55)
+                    };
                     ui.container(
                         Style::row()
                             .w_fill()
                             .rounded(RADIUS_LG)
                             .p(4.0)
-                            .bg(t.toolbar_bg)
-                            .border(1.0, t.glass_border_subtle)
+                            .bg(tray_bg)
+                            .border(1.0, t.glass_border)
                             .gap(4.0)
                             .items_center(),
                     )
@@ -2210,12 +2209,19 @@ impl SnapMailApp {
 
                                             let indent_px = (row.depth.min(3) as f32) * 12.0;
                                             let mut chevron_clicked = false;
-                                            let mut star_clicked = false;
 
                                             let resp = ui.key(&msg.id, |ui| {
                                                 ui.container(Style::row().w_fill()).children(|ui| {
                                                     if indent_px > 0.0 {
-                                                        ui.container(Style::column().w(indent_px));
+                                                        ui.container(Style::row().w(indent_px).items_center()).children(|ui| {
+                                                            ui.container(
+                                                                Style::column()
+                                                                    .w(2.0)
+                                                                    .h(24.0)
+                                                                    .rounded(RADIUS_FULL)
+                                                                    .bg(t.glass_border),
+                                                            );
+                                                        });
                                                     }
                                                     let ((), inner_resp) = ui
                                                         .container(
@@ -2350,30 +2356,10 @@ impl SnapMailApp {
                                                                         .items_center()
                                                                         .gap(XS)
                                                                         .children(|ui| {
-                                                                            let star_tip = if msg.is_starred {
-                                                                                match self.lang {
-                                                                                    Lang::En => "Unstar",
-                                                                                    Lang::Vi => "Bỏ sao",
-                                                                                }
-                                                                            } else {
-                                                                                match self.lang {
-                                                                                    Lang::En => "Star",
-                                                                                    Lang::Vi => "Gắn sao",
-                                                                                }
-                                                                            };
-                                                                            let star_btn = ui
-                                                                                .button("")
-                                                                                .icon(IconName::Star)
-                                                                                .icon_only()
-                                                                                .tooltip(star_tip)
-                                                                                .small();
-                                                                            let star_clicked_now = if msg.is_starred {
-                                                                                star_btn.outline().clicked()
-                                                                            } else {
-                                                                                star_btn.ghost().clicked()
-                                                                            };
-                                                                            if star_clicked_now {
-                                                                                star_clicked = true;
+                                                                            if msg.is_starred {
+                                                                                ui.icon(IconName::Star)
+                                                                                    .size(12)
+                                                                                    .text_color(Color::hex(0xF59E0B));
                                                                             }
 
                                                                             ui.text(format_short_date(
@@ -2403,12 +2389,11 @@ impl SnapMailApp {
                                                             }
 
                                                             // Row 3: Preview snippet
-                                                            if !is_reply {
-                                                                ui.text(clean_snippet_text(&msg.snippet))
-                                                                    .text_size(12.0)
-                                                                    .text_color(t.on_surface_muted)
-                                                                    .truncate();
-                                                            }
+                                                            let _ = is_reply;
+                                                            ui.text(clean_snippet_text(&msg.snippet))
+                                                                .text_size(12.0)
+                                                                .text_color(t.on_surface_muted)
+                                                                .truncate();
 
                                                             // Row 4: Labels + Attachment count pill
                                                             if !msg.label_ids.is_empty()
@@ -2416,6 +2401,7 @@ impl SnapMailApp {
                                                             {
                                                                 ui.row()
                                                                     .w_fill()
+                                                                    .pt(2.0)
                                                                     .items_center()
                                                                     .justify_between()
                                                                     .gap(XS)
@@ -2483,9 +2469,6 @@ impl SnapMailApp {
 
                                             if chevron_clicked {
                                                 toggled_thread = Some(msg.id.clone());
-                                            } else if star_clicked {
-                                                toggle_star =
-                                                    Some((msg.id.clone(), !msg.is_starred));
                                             } else if (resp.pressed() || resp.clicked())
                                                 && !is_selected
                                             {
@@ -2506,7 +2489,6 @@ impl SnapMailApp {
                         }
                     }
                 }
-            });
         });
 
         if let Some(pill) = next_pill {
@@ -2515,15 +2497,6 @@ impl SnapMailApp {
         }
         if do_empty_trash {
             self.send_cmd(AppCommand::EmptyTrash);
-        }
-        if let Some((msg_id, is_starred)) = toggle_star {
-            if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
-                m.is_starred = is_starred;
-            }
-            self.send_cmd(AppCommand::SetStarred {
-                message_id: msg_id,
-                is_starred,
-            });
         }
         if let Some(draft) = open_draft {
             if let Some(ref reply_id) = draft.reply_to_message_id {
@@ -2556,18 +2529,9 @@ impl SnapMailApp {
                 .bg(t.glass_reading)
                 .border(1.0, t.glass_border)
                 .rounded(RADIUS_XL)
-                .p(1.0)
                 .overflow_hidden(),
         )
         .children(|ui| {
-            ui.container(
-                Style::column()
-                    .fill()
-                    .bg(t.glass_reading)
-                    .rounded(RADIUS_XL - 1.0)
-                    .overflow_hidden(),
-            )
-            .children(|ui| {
                 let Some(view) = self.selected_view.clone() else {
                     let is_drafts_view =
                         matches!(&self.active_nav, NavTarget::Folder(f) if f == FOLDER_DRAFTS);
@@ -2649,7 +2613,7 @@ impl SnapMailApp {
                                             if reply_active {
                                                 t.primary
                                             } else {
-                                                t.glass_border_subtle
+                                                t.glass_border
                                             },
                                         )
                                         .rounded(8.0)
@@ -2683,7 +2647,7 @@ impl SnapMailApp {
                             if toolbar_action_btn(
                                 ui,
                                 t,
-                                IconName::Undo,
+                                None,
                                 reply_all_label,
                                 None,
                                 active_mode == Some(ComposerMode::ReplyAll),
@@ -2693,7 +2657,7 @@ impl SnapMailApp {
                             if toolbar_action_btn(
                                 ui,
                                 t,
-                                IconName::Redo,
+                                None,
                                 fwd_label,
                                 None,
                                 active_mode == Some(ComposerMode::Forward),
@@ -3056,12 +3020,12 @@ impl SnapMailApp {
                             Style::column()
                                 .w_fill()
                                 .px(32.0)
-                                .py(24.0)
-                                .gap(LG),
+                                .py(18.0)
+                                .gap(12.0),
                         )
                         .children(|ui| {
                             // Email header block
-                            ui.container(Style::column().w_fill().gap(MD)).children(|ui| {
+                            ui.container(Style::column().w_fill().gap(10.0)).children(|ui| {
                                 // Subject + right-aligned label pills
                                 ui.row()
                                     .w_fill()
@@ -3373,7 +3337,6 @@ impl SnapMailApp {
                 if self.composer.is_some() {
                     self.render_reply_composer(ui, composer_h);
                 }
-            });
         });
 
         if let Some((message_id, is_starred)) = set_star_cmd {
@@ -3902,19 +3865,29 @@ impl App for SnapMailApp {
         let body_h = (win_h - TITLEBAR_HEIGHT - 1.0 - WORKSPACE_GAP * 2.0).max(100.0);
         let reading_pane_w = (win_w - SIDEBAR_WIDTH - LIST_PANE_WIDTH - WORKSPACE_GAP * 4.0).max(240.0);
 
-        ui.column().fill().bg(self.theme.backdrop).children(|ui| {
-            self.render_top_bar(ui);
-            ui.container(
-                Style::row()
-                    .w_fill()
-                    .h_fill()
-                    .p(WORKSPACE_GAP)
-                    .gap(WORKSPACE_GAP),
-            )
-            .children(|ui| {
-                self.render_sidebar(ui);
-                self.render_message_list(ui);
-                self.render_reading_pane(ui, reading_pane_w, body_h);
+        ui.stack().fill().bg(self.theme.backdrop).children(|ui| {
+            let mesh_bmp = if self.theme.is_dark {
+                self.icons.mesh_dark.as_ref()
+            } else {
+                self.icons.mesh_light.as_ref()
+            };
+            if let Some(bmp) = mesh_bmp {
+                ui.image(bmp).size(win_w, win_h);
+            }
+            ui.column().fill().children(|ui| {
+                self.render_top_bar(ui);
+                ui.container(
+                    Style::row()
+                        .w_fill()
+                        .h_fill()
+                        .p(WORKSPACE_GAP)
+                        .gap(WORKSPACE_GAP),
+                )
+                .children(|ui| {
+                    self.render_sidebar(ui);
+                    self.render_message_list(ui);
+                    self.render_reading_pane(ui, reading_pane_w, body_h);
+                });
             });
         });
 
@@ -4333,7 +4306,7 @@ fn open_external_url(target: &str) {
 fn toolbar_action_btn(
     ui: &mut Ui<'_>,
     t: Theme,
-    icon: IconName,
+    icon: Option<IconName>,
     label: &str,
     key_hint: Option<&str>,
     active: bool,
@@ -4365,7 +4338,9 @@ fn toolbar_action_btn(
             }
         })
         .children_with_response(|ui| {
-            ui.icon(icon).size(13).text_color(text_color);
+            if let Some(ic) = icon {
+                ui.icon(ic).size(13).text_color(text_color);
+            }
             ui.text(label)
                 .text_size(12.0)
                 .font_medium()
