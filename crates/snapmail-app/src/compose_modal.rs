@@ -3,20 +3,28 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::OnceLock;
 
-use cpui::{Color, IconName, Key, Shortcut, Style, Ui, Waker};
-use snapmail_core::OutgoingAttachment;
+use cpui::{Color, IconName, Key, Scrollbar, Shortcut, Style, Ui, Waker};
+use snapmail_core::{Contact, EmailSignature, OutgoingAttachment};
 
+use crate::i18n::{self, Lang};
 use crate::icons::SoftIcons;
 use crate::theme::{
     Theme, LABEL_SM, LG, MD, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, SM,
     TITLE_MD, XS,
 };
-use crate::ui::Lang;
 
 static SOFT_ICONS: OnceLock<SoftIcons> = OnceLock::new();
 
 fn soft_icons() -> &'static SoftIcons {
     SOFT_ICONS.get_or_init(SoftIcons::load)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecipientField {
+    #[default]
+    To,
+    Cc,
+    Bcc,
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +38,13 @@ pub struct ComposeModalState {
     pub bcc_addrs: String,
     pub show_cc: bool,
     pub show_bcc: bool,
+    pub active_recipient_field: RecipientField,
+    pub show_contact_picker: bool,
+    pub contact_picker_query: String,
+    pub selected_signature_id: Option<String>,
+    pub applied_signature_text: Option<String>,
+    pub show_signature_menu: bool,
+    pub draft_saved_indicator: bool,
     pub subject: String,
     pub body: String,
     pub attachments: Vec<OutgoingAttachment>,
@@ -49,6 +64,13 @@ impl ComposeModalState {
             bcc_addrs: String::new(),
             show_cc: false,
             show_bcc: false,
+            active_recipient_field: RecipientField::To,
+            show_contact_picker: false,
+            contact_picker_query: String::new(),
+            selected_signature_id: None,
+            applied_signature_text: None,
+            show_signature_menu: false,
+            draft_saved_indicator: false,
             subject: String::new(),
             body: String::new(),
             attachments: Vec::new(),
@@ -56,6 +78,95 @@ impl ComposeModalState {
             status: None,
         }
     }
+
+    pub fn apply_signature(&mut self, sig: Option<&EmailSignature>) {
+        // 1. Strip previously applied signature block if present
+        if let Some(old_sig) = self.applied_signature_text.take() {
+            let trimmed_old = old_sig.trim_end();
+            if !trimmed_old.is_empty() {
+                let block = format!("-- \n{trimmed_old}");
+                let variants = [
+                    format!("\n\n{block}\n\n"),
+                    format!("\n\n{block}"),
+                    format!("{block}\n\n"),
+                    block,
+                ];
+                for variant in &variants {
+                    if let Some(pos) = self.body.find(variant.as_str()) {
+                        let replacement = if variant.starts_with("\n\n") && variant.ends_with("\n\n")
+                        {
+                            "\n\n"
+                        } else {
+                            ""
+                        };
+                        self.body.replace_range(pos..pos + variant.len(), replacement);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Insert new signature above quoted text if present, otherwise at end
+        let Some(new_sig) = sig else {
+            self.selected_signature_id = None;
+            return;
+        };
+        let sig_body = new_sig.body.trim_end();
+        self.selected_signature_id = Some(new_sig.id.clone());
+        if sig_body.is_empty() {
+            self.applied_signature_text = None;
+            return;
+        }
+        self.applied_signature_text = Some(sig_body.to_string());
+        let block = format!("-- \n{sig_body}");
+
+        if let Some(quote_idx) = find_quoted_reply_offset(&self.body) {
+            let before = self.body[..quote_idx].trim_end_matches('\n');
+            let quoted = self.body[quote_idx..].trim_start_matches('\n');
+            if before.is_empty() {
+                self.body = format!("\n\n{block}\n\n{quoted}");
+            } else {
+                self.body = format!("{before}\n\n{block}\n\n{quoted}");
+            }
+        } else {
+            let trimmed = self.body.trim_end_matches('\n');
+            if trimmed.is_empty() {
+                self.body = format!("\n\n{block}");
+            } else {
+                self.body = format!("{trimmed}\n\n{block}");
+            }
+        }
+    }
+
+    fn active_field_mut(&mut self) -> &mut String {
+        match self.active_recipient_field {
+            RecipientField::To => &mut self.to_addrs,
+            RecipientField::Cc => &mut self.cc_addrs,
+            RecipientField::Bcc => &mut self.bcc_addrs,
+        }
+    }
+
+    fn active_field_str(&self) -> &str {
+        match self.active_recipient_field {
+            RecipientField::To => &self.to_addrs,
+            RecipientField::Cc => &self.cc_addrs,
+            RecipientField::Bcc => &self.bcc_addrs,
+        }
+    }
+}
+
+fn find_quoted_reply_offset(body: &str) -> Option<usize> {
+    let markers = [
+        "\nOn ",
+        "\nVào ",
+        "\n-----Original Message-----",
+        "\n----- Forwarded",
+        "\n> ",
+    ];
+    markers
+        .iter()
+        .filter_map(|m| body.find(m))
+        .min()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +285,64 @@ pub fn spawn_save_file_dialog(default_name: String, waker: Waker) -> Receiver<Op
     rx
 }
 
+fn format_contact_recipient(contact: &Contact) -> String {
+    let name = contact.name.trim();
+    let email = contact.email.trim();
+    if name.is_empty() {
+        email.to_string()
+    } else {
+        format!("{name} <{email}>")
+    }
+}
+
+fn extract_active_token(raw: &str) -> &str {
+    raw.rsplit(',').next().map(str::trim).unwrap_or("")
+}
+
+pub fn replace_last_recipient_token(raw: &str, formatted: &str) -> String {
+    match raw.rfind(',') {
+        Some(idx) => {
+            let prefix = raw[..=idx].trim_end();
+            format!("{prefix} {formatted}, ")
+        }
+        None => format!("{formatted}, "),
+    }
+}
+
+fn append_recipient_entry(raw: &mut String, formatted: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        *raw = format!("{formatted}, ");
+    } else if trimmed.ends_with(',') {
+        *raw = format!("{trimmed} {formatted}, ");
+    } else {
+        *raw = format!("{trimmed}, {formatted}, ");
+    }
+}
+
+fn matching_contacts<'a>(contacts: &'a [Contact], query: &str, limit: usize) -> Vec<&'a Contact> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut matches: Vec<&Contact> = contacts
+        .iter()
+        .filter(|c| {
+            c.name.to_lowercase().contains(&q)
+                || c.email.to_lowercase().contains(&q)
+                || c.company.to_lowercase().contains(&q)
+        })
+        .collect();
+    matches.sort_by(|a, b| {
+        b.is_favorite
+            .cmp(&a.is_favorite)
+            .then_with(|| b.use_count.cmp(&a.use_count))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    matches.truncate(limit);
+    matches
+}
+
 fn attachment_badge_style(t: Theme, filename: &str) -> (&'static str, Color, Color) {
     let ext = filename
         .rsplit('.')
@@ -204,11 +373,15 @@ fn field_label(ui: &mut Ui<'_>, t: Theme, text: &str) {
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_compose_modal(
     ui: &mut Ui<'_>,
     t: Theme,
     lang: Lang,
+    account_display_name: &str,
     account_email: &str,
+    contacts: &[Contact],
+    signatures: &[EmailSignature],
     state: &mut ComposeModalState,
     is_sending: bool,
 ) -> ComposeModalAction {
@@ -221,67 +394,34 @@ pub fn render_compose_modal(
             return ComposeModalAction::Send;
         }
     } else if ui.take_key(Key::Escape) {
+        if state.show_contact_picker || state.show_signature_menu {
+            state.show_contact_picker = false;
+            state.show_signature_menu = false;
+            return ComposeModalAction::None;
+        }
         return ComposeModalAction::Close;
     }
 
     let (win_w, win_h) = ui.window_size();
-    let modal_w = 740.0_f32.min(win_w - 48.0).max(460.0);
-    let modal_h = 600.0_f32.min(win_h - 48.0).max(420.0);
+    let modal_w = 760.0_f32.min(win_w - 48.0).max(480.0);
+    let modal_h = 620.0_f32.min(win_h - 48.0).max(440.0);
 
-    let title = match lang {
-        Lang::En => "New Message",
-        Lang::Vi => "Soạn thư mới",
-    };
-    let close_tip = match lang {
-        Lang::En => "Close compose dialog",
-        Lang::Vi => "Đóng hộp thoại soạn thư",
-    };
-    let to_label = match lang {
-        Lang::En => "To",
-        Lang::Vi => "Đến",
-    };
-    let subj_label = match lang {
-        Lang::En => "Subject",
-        Lang::Vi => "Tiêu đề",
-    };
-    let to_placeholder = match lang {
-        Lang::En => "recipient@example.com, ...",
-        Lang::Vi => "nguoinhan@example.com, ...",
-    };
-    let subj_placeholder = match lang {
-        Lang::En => "Add a subject...",
-        Lang::Vi => "Nhập tiêu đề...",
-    };
-    let body_placeholder = match lang {
-        Lang::En => "Write your message...",
-        Lang::Vi => "Nhập nội dung thư...",
-    };
-    let attach_label = match lang {
-        Lang::En => "Attach Files",
-        Lang::Vi => "Đính kèm tệp",
-    };
-    let send_label = match (is_sending, lang) {
-        (true, Lang::En) => "Sending...",
-        (true, Lang::Vi) => "Đang gửi...",
-        (false, Lang::En) => "Send",
-        (false, Lang::Vi) => "Gửi",
-    };
-    let save_draft_label = match lang {
-        Lang::En => "Save Draft",
-        Lang::Vi => "Lưu nháp",
-    };
-    let discard_label = match lang {
-        Lang::En => "Discard",
-        Lang::Vi => "Hủy bỏ",
-    };
-    let ready_label = match lang {
-        Lang::En => "Draft ready",
-        Lang::Vi => "Sẵn sàng soạn thư",
+    let from_display = if account_display_name.trim().is_empty() {
+        account_email.to_string()
+    } else {
+        format!("{} <{}>", account_display_name.trim(), account_email)
     };
 
     let show_cc_row = state.show_cc || !state.cc_addrs.trim().is_empty();
     let show_bcc_row = state.show_bcc || !state.bcc_addrs.trim().is_empty();
     let has_error = matches!(state.status, Some((true, _)));
+
+    let active_token = extract_active_token(state.active_field_str()).to_string();
+    let autocomplete_matches = if !state.show_contact_picker && !active_token.is_empty() {
+        matching_contacts(contacts, &active_token, 5)
+    } else {
+        Vec::new()
+    };
 
     let mut remove_att_idx: Option<usize> = None;
 
@@ -297,7 +437,6 @@ pub fn render_compose_modal(
             .justify_center(),
     )
     .children(|ui| {
-        // Outer floating glassmorphic modal shell
         ui.container(
             Style::column()
                 .w(modal_w)
@@ -309,7 +448,6 @@ pub fn render_compose_modal(
                 .overflow_hidden(),
         )
         .children(|ui| {
-            // Inner rounded container so header/footer never paint over outer corners
             ui.container(
                 Style::column()
                     .w_fill()
@@ -331,7 +469,6 @@ pub fn render_compose_modal(
                         .gap(MD),
                 )
                 .children(|ui| {
-                    // Left: Soft 3D icon badge + title + sender email pill
                     ui.row().items_center().gap(SM).children(|ui| {
                         let icons = soft_icons();
                         ui.container(
@@ -350,7 +487,7 @@ pub fn render_compose_modal(
                             }
                         });
 
-                        ui.text(title)
+                        ui.text(i18n::compose_title(lang))
                             .text_size(TITLE_MD)
                             .font_semibold()
                             .text_color(t.on_surface);
@@ -372,14 +509,17 @@ pub fn render_compose_modal(
                                     .rounded(RADIUS_FULL)
                                     .bg(t.primary),
                             );
-                            ui.text(account_email)
+                            ui.text(i18n::compose_from_prefix(lang))
+                                .text_size(11.0)
+                                .text_color(t.on_surface_muted);
+                            ui.text(from_display)
                                 .text_size(11.0)
                                 .mono()
-                                .text_color(t.on_surface_muted);
+                                .text_color(t.on_surface)
+                                .truncate();
                         });
                     });
 
-                    // Right: non-error status text + circular frosted Close pill button
                     ui.row().items_center().gap(SM).children(|ui| {
                         match state.status {
                             Some((false, ref msg)) => {
@@ -389,7 +529,7 @@ pub fn render_compose_modal(
                                     .tabular_nums(true);
                             }
                             None => {
-                                ui.text(ready_label)
+                                ui.text(i18n::compose_ready_label(lang))
                                     .text_size(11.0)
                                     .text_color(t.on_surface_muted);
                             }
@@ -410,7 +550,7 @@ pub fn render_compose_modal(
                                 .button("")
                                 .icon(IconName::Close)
                                 .icon_only()
-                                .tooltip(close_tip)
+                                .tooltip(i18n::compose_close_tip(lang))
                                 .ghost()
                                 .small()
                                 .clicked()
@@ -428,14 +568,29 @@ pub fn render_compose_modal(
                 let fields_card_h = 78.0
                     + if show_cc_row { 39.0 } else { 0.0 }
                     + if show_bcc_row { 39.0 } else { 0.0 };
+                let autocomplete_h = if autocomplete_matches.is_empty() {
+                    0.0
+                } else {
+                    (autocomplete_matches.len() as f32 * 34.0) + 12.0
+                };
+                let picker_h = if state.show_contact_picker { 176.0 } else { 0.0 };
                 let att_strip_h = if state.attachments.is_empty() {
                     0.0
                 } else {
                     60.0
                 };
-                // Header ~54 + Footer ~60 + inner vertical padding/gaps
-                let body_h = (modal_h - 54.0 - 60.0 - error_h - fields_card_h - att_strip_h - 44.0)
-                    .max(120.0);
+                let sig_menu_h = if state.show_signature_menu { 120.0 } else { 0.0 };
+                let body_h = (modal_h
+                    - 54.0
+                    - 60.0
+                    - error_h
+                    - fields_card_h
+                    - autocomplete_h
+                    - picker_h
+                    - att_strip_h
+                    - sig_menu_h
+                    - 44.0)
+                    .max(110.0);
 
                 ui.container(
                     Style::column()
@@ -446,7 +601,6 @@ pub fn render_compose_modal(
                         .gap(SM),
                 )
                 .children(|ui| {
-                    // Error / Validation Banner
                     if let Some((true, ref msg)) = state.status {
                         ui.container(
                             Style::row()
@@ -479,7 +633,7 @@ pub fn render_compose_modal(
                             .overflow_hidden(),
                     )
                     .children(|ui| {
-                        // To row + Cc/Bcc toggles
+                        // To row + Contacts picker button + Cc/Bcc toggles
                         ui.container(
                             Style::row()
                                 .w_fill()
@@ -491,30 +645,53 @@ pub fn render_compose_modal(
                         )
                         .children(|ui| {
                             ui.row().w_fill().items_center().gap(MD).children(|ui| {
-                                field_label(ui, t, to_label);
-                                ui.text_input(&mut state.to_addrs)
+                                field_label(ui, t, i18n::compose_to_label(lang));
+                                let prev_to = state.to_addrs.clone();
+                                let to_resp = ui
+                                    .text_input(&mut state.to_addrs)
                                     .unframed()
                                     .w_fill()
-                                    .placeholder(to_placeholder);
+                                    .placeholder(i18n::compose_to_placeholder(lang));
+                                if to_resp.clicked() || state.to_addrs != prev_to {
+                                    state.active_recipient_field = RecipientField::To;
+                                }
                             });
 
                             ui.row().items_center().gap(XS).children(|ui| {
+                                let contacts_btn = ui
+                                    .button(i18n::compose_contacts_btn(lang))
+                                    .small()
+                                    .tooltip(i18n::compose_contacts_tip(lang));
+                                if if state.show_contact_picker {
+                                    contacts_btn.outline().clicked()
+                                } else {
+                                    contacts_btn.ghost().clicked()
+                                } {
+                                    state.show_contact_picker = !state.show_contact_picker;
+                                }
+
                                 let cc_btn = ui.button("Cc").small();
-                                if if state.show_cc {
+                                if if show_cc_row {
                                     cc_btn.outline().clicked()
                                 } else {
                                     cc_btn.ghost().clicked()
                                 } {
                                     state.show_cc = !state.show_cc;
+                                    if state.show_cc {
+                                        state.active_recipient_field = RecipientField::Cc;
+                                    }
                                 }
 
                                 let bcc_btn = ui.button("Bcc").small();
-                                if if state.show_bcc {
+                                if if show_bcc_row {
                                     bcc_btn.outline().clicked()
                                 } else {
                                     bcc_btn.ghost().clicked()
                                 } {
                                     state.show_bcc = !state.show_bcc;
+                                    if state.show_bcc {
+                                        state.active_recipient_field = RecipientField::Bcc;
+                                    }
                                 }
                             });
                         });
@@ -531,10 +708,15 @@ pub fn render_compose_modal(
                             )
                             .children(|ui| {
                                 field_label(ui, t, "Cc");
-                                ui.text_input(&mut state.cc_addrs)
+                                let prev_cc = state.cc_addrs.clone();
+                                let cc_resp = ui
+                                    .text_input(&mut state.cc_addrs)
                                     .unframed()
                                     .w_fill()
-                                    .placeholder(to_placeholder);
+                                    .placeholder(i18n::compose_to_placeholder(lang));
+                                if cc_resp.clicked() || state.cc_addrs != prev_cc {
+                                    state.active_recipient_field = RecipientField::Cc;
+                                }
                             });
                         }
 
@@ -550,10 +732,15 @@ pub fn render_compose_modal(
                             )
                             .children(|ui| {
                                 field_label(ui, t, "Bcc");
-                                ui.text_input(&mut state.bcc_addrs)
+                                let prev_bcc = state.bcc_addrs.clone();
+                                let bcc_resp = ui
+                                    .text_input(&mut state.bcc_addrs)
                                     .unframed()
                                     .w_fill()
-                                    .placeholder(to_placeholder);
+                                    .placeholder(i18n::compose_to_placeholder(lang));
+                                if bcc_resp.clicked() || state.bcc_addrs != prev_bcc {
+                                    state.active_recipient_field = RecipientField::Bcc;
+                                }
                             });
                         }
 
@@ -569,15 +756,82 @@ pub fn render_compose_modal(
                                 .gap(MD),
                         )
                         .children(|ui| {
-                            field_label(ui, t, subj_label);
+                            field_label(ui, t, i18n::compose_subject_label(lang));
                             ui.text_input(&mut state.subject)
                                 .unframed()
                                 .w_fill()
-                                .placeholder(subj_placeholder);
+                                .placeholder(i18n::compose_subject_placeholder(lang));
                         });
                     });
 
-                    // 3. Tactile Glass Attachment Chips (shown when attachments exist)
+                    // Autocomplete dropdown card directly below recipient rows
+                    if !autocomplete_matches.is_empty() {
+                        ui.container(
+                            Style::column()
+                                .w_fill()
+                                .bg(t.modal_surface)
+                                .border(1.0, t.card_selected_border)
+                                .rounded(RADIUS_LG)
+                                .p(XS)
+                                .gap(2.0),
+                        )
+                        .children(|ui| {
+                            for contact in autocomplete_matches {
+                                let formatted = format_contact_recipient(contact);
+                                let ((), row_resp) = ui
+                                    .container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h(32.0)
+                                            .rounded(RADIUS_MD)
+                                            .px(SM)
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(SM),
+                                    )
+                                    .hover(|s| s.bg(t.nav_hover_bg))
+                                    .children_with_response(|ui| {
+                                        ui.row().items_center().gap(SM).children(|ui| {
+                                            if contact.is_favorite {
+                                                ui.icon(IconName::Star)
+                                                    .size(12.0)
+                                                    .text_color(t.primary);
+                                            }
+                                            let primary = if contact.name.trim().is_empty() {
+                                                contact.email.as_str()
+                                            } else {
+                                                contact.name.as_str()
+                                            };
+                                            ui.text(primary)
+                                                .text_size(LABEL_SM)
+                                                .font_semibold()
+                                                .text_color(t.on_surface);
+                                            ui.text(&contact.email)
+                                                .text_size(11.0)
+                                                .mono()
+                                                .text_color(t.on_surface_muted);
+                                        });
+
+                                        if !contact.company.trim().is_empty() {
+                                            ui.text(&contact.company)
+                                                .text_size(11.0)
+                                                .text_color(t.on_surface_muted);
+                                        }
+                                    });
+                                if row_resp.clicked() {
+                                    let field = state.active_field_mut();
+                                    *field = replace_last_recipient_token(field, &formatted);
+                                }
+                            }
+                        });
+                    }
+
+                    // Quick Contact Picker Panel
+                    if state.show_contact_picker {
+                        render_quick_contact_picker(ui, t, lang, contacts, state);
+                    }
+
+                    // 3. Tactile Glass Attachment Chips
                     if !state.attachments.is_empty() {
                         ui.row().w_fill().items_center().gap(SM).flex_wrap().children(|ui| {
                             for (idx, att) in state.attachments.iter().enumerate() {
@@ -596,7 +850,6 @@ pub fn render_compose_modal(
                                         .items_center(),
                                 )
                                 .children(|ui| {
-                                    // Colored 26x26 extension badge
                                     ui.container(
                                         Style::row()
                                             .size(26.0, 26.0)
@@ -612,7 +865,6 @@ pub fn render_compose_modal(
                                             .text_color(badge_fg);
                                     });
 
-                                    // Filename + mono size
                                     ui.column().gap(1.0).children(|ui| {
                                         ui.text(&att.filename)
                                             .text_size(12.0)
@@ -625,7 +877,6 @@ pub fn render_compose_modal(
                                             .tabular_nums(true);
                                     });
 
-                                    // Crisp remove x button
                                     let ((), remove_resp) = ui
                                         .container(
                                             Style::row()
@@ -648,7 +899,7 @@ pub fn render_compose_modal(
                         });
                     }
 
-                    // 4. Spacious Body Editor
+                    // 4. Spacious Scrollable Body Editor
                     ui.container(
                         Style::column()
                             .w_fill()
@@ -656,16 +907,28 @@ pub fn render_compose_modal(
                             .bg(t.modal_card_bg)
                             .border(1.0, t.glass_border_subtle)
                             .rounded(RADIUS_LG)
-                            .p(SM),
+                            .p(SM)
+                            .overflow_hidden(),
                     )
                     .children(|ui| {
-                        ui.textarea(&mut state.body)
-                            .unframed()
-                            .multiline(10)
-                            .max_rows(16)
+                        ui.scroll()
+                            .scrollbar(Scrollbar::Auto)
                             .w_fill()
-                            .placeholder(body_placeholder);
+                            .h_fill()
+                            .children(|ui| {
+                                ui.textarea(&mut state.body)
+                                    .unframed()
+                                    .multiline(12)
+                                    .max_rows(30)
+                                    .w_fill()
+                                    .placeholder(i18n::compose_body_placeholder(lang));
+                            });
                     });
+
+                    // Inline Signature Menu (when open)
+                    if state.show_signature_menu {
+                        render_signature_selector_panel(ui, t, lang, signatures, state);
+                    }
                 });
 
                 glass_divider(ui, t);
@@ -683,48 +946,88 @@ pub fn render_compose_modal(
                         .gap(SM),
                 )
                 .children(|ui| {
-                    // Left: Attach Files frosted glass pill + count badge
-                    let ((), attach_resp) = ui
-                        .container(
-                            Style::row()
-                                .h(34.0)
-                                .bg(t.glass_pill)
-                                .border(1.0, t.glass_border)
-                                .rounded(RADIUS_LG)
-                                .px(MD)
-                                .gap(6.0)
-                                .items_center(),
-                        )
-                        .children_with_response(|ui| {
-                            ui.icon(IconName::Paperclip)
-                                .size(13)
-                                .text_color(t.on_surface_muted);
-                            ui.text(attach_label)
+                    // Left: Attach Files + Signature selector
+                    ui.row().items_center().gap(SM).children(|ui| {
+                        let ((), attach_resp) = ui
+                            .container(
+                                Style::row()
+                                    .h(34.0)
+                                    .bg(t.glass_pill)
+                                    .border(1.0, t.glass_border)
+                                    .rounded(RADIUS_LG)
+                                    .px(MD)
+                                    .gap(6.0)
+                                    .items_center(),
+                            )
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::Paperclip)
+                                    .size(13)
+                                    .text_color(t.on_surface_muted);
+                                ui.text(i18n::compose_attach_btn(lang))
+                                    .text_size(LABEL_SM)
+                                    .font_medium()
+                                    .text_color(t.on_surface);
+                                if !state.attachments.is_empty() {
+                                    ui.container(
+                                        Style::row()
+                                            .bg(t.primary_tint)
+                                            .rounded(RADIUS_FULL)
+                                            .px(6.0)
+                                            .py(1.0)
+                                            .items_center()
+                                            .justify_center(),
+                                    )
+                                    .children(|ui| {
+                                        ui.text(format!("{}", state.attachments.len()))
+                                            .text_size(11.0)
+                                            .font_semibold()
+                                            .text_color(t.on_primary_tint)
+                                            .tabular_nums(true);
+                                    });
+                                }
+                            });
+                        if attach_resp.clicked() {
+                            action = ComposeModalAction::PickFiles;
+                        }
+
+                        // Signature selector pill
+                        let active_sig_name = state
+                            .selected_signature_id
+                            .as_deref()
+                            .and_then(|id| signatures.iter().find(|s| s.id == id))
+                            .map(|s| s.name.as_str())
+                            .unwrap_or_else(|| i18n::compose_signature_none(lang));
+                        let ((), sig_resp) = ui
+                            .container(
+                                Style::row()
+                                    .h(34.0)
+                                    .bg(t.glass_pill)
+                                    .border(1.0, t.glass_border)
+                                    .rounded(RADIUS_LG)
+                                    .px(MD)
+                                    .gap(6.0)
+                                    .items_center(),
+                            )
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::Edit)
+                                    .size(12)
+                                    .text_color(t.on_surface_muted);
+                                ui.text(format!(
+                                    "{} {}",
+                                    i18n::compose_signature_prefix(lang),
+                                    active_sig_name
+                                ))
                                 .text_size(LABEL_SM)
                                 .font_medium()
                                 .text_color(t.on_surface);
-                            if !state.attachments.is_empty() {
-                                ui.container(
-                                    Style::row()
-                                        .bg(t.primary_tint)
-                                        .rounded(RADIUS_FULL)
-                                        .px(6.0)
-                                        .py(1.0)
-                                        .items_center()
-                                        .justify_center(),
-                                )
-                                .children(|ui| {
-                                    ui.text(format!("{}", state.attachments.len()))
-                                        .text_size(11.0)
-                                        .font_semibold()
-                                        .text_color(t.on_primary_tint)
-                                        .tabular_nums(true);
-                                });
-                            }
-                        });
-                    if attach_resp.clicked() {
-                        action = ComposeModalAction::PickFiles;
-                    }
+                                ui.icon(IconName::ChevronDown)
+                                    .size(12)
+                                    .text_color(t.on_surface_muted);
+                            });
+                        if sig_resp.clicked() {
+                            state.show_signature_menu = !state.show_signature_menu;
+                        }
+                    });
 
                     // Right: Discard + Save Draft + Luminous Indigo Send CTA
                     ui.row().items_center().gap(SM).children(|ui| {
@@ -741,7 +1044,7 @@ pub fn render_compose_modal(
                                 ui.icon(IconName::Trash)
                                     .size(13)
                                     .text_color(t.danger_text);
-                                ui.text(discard_label)
+                                ui.text(i18n::compose_discard_btn(lang))
                                     .text_size(LABEL_SM)
                                     .font_medium()
                                     .text_color(t.danger_text);
@@ -758,15 +1061,32 @@ pub fn render_compose_modal(
                                     .border(1.0, t.glass_border)
                                     .rounded(RADIUS_LG)
                                     .px(MD)
+                                    .gap(6.0)
                                     .items_center(),
                             )
                             .children_with_response(|ui| {
-                                ui.text(save_draft_label)
+                                ui.text(i18n::compose_save_draft_btn(lang))
                                     .text_size(LABEL_SM)
                                     .font_medium()
                                     .text_color(t.on_surface);
+                                if state.draft_saved_indicator {
+                                    ui.container(
+                                        Style::row()
+                                            .bg(t.primary_tint)
+                                            .rounded(RADIUS_FULL)
+                                            .px(6.0)
+                                            .py(1.0),
+                                    )
+                                    .children(|ui| {
+                                        ui.text(i18n::compose_draft_saved_badge(lang))
+                                            .text_size(10.0)
+                                            .font_semibold()
+                                            .text_color(t.on_primary_tint);
+                                    });
+                                }
                             });
                         if draft_resp.clicked() {
+                            state.draft_saved_indicator = true;
                             action = ComposeModalAction::SaveDraft;
                         }
 
@@ -789,7 +1109,7 @@ pub fn render_compose_modal(
                                 ui.icon(IconName::Send)
                                     .size(13)
                                     .text_color(t.on_primary);
-                                ui.text(send_label)
+                                ui.text(i18n::compose_send_btn(lang, is_sending))
                                     .text_size(LABEL_SM)
                                     .font_semibold()
                                     .text_color(t.on_primary);
@@ -831,6 +1151,226 @@ pub fn render_compose_modal(
     action
 }
 
+fn render_quick_contact_picker(
+    ui: &mut Ui<'_>,
+    t: Theme,
+    lang: Lang,
+    contacts: &[Contact],
+    state: &mut ComposeModalState,
+) {
+    let q = state.contact_picker_query.trim().to_lowercase();
+    let mut list: Vec<&Contact> = contacts
+        .iter()
+        .filter(|c| {
+            q.is_empty()
+                || c.name.to_lowercase().contains(&q)
+                || c.email.to_lowercase().contains(&q)
+                || c.company.to_lowercase().contains(&q)
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        b.is_favorite
+            .cmp(&a.is_favorite)
+            .then_with(|| b.use_count.cmp(&a.use_count))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    ui.container(
+        Style::column()
+            .w_fill()
+            .h(168.0)
+            .bg(t.modal_surface)
+            .border(1.0, t.card_selected_border)
+            .rounded(RADIUS_LG)
+            .p(SM)
+            .gap(XS),
+    )
+    .children(|ui| {
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .gap(SM)
+            .children(|ui| {
+                ui.container(
+                    Style::row()
+                        .w_fill()
+                        .h(30.0)
+                        .bg(t.glass_pill)
+                        .border(1.0, t.glass_border_subtle)
+                        .rounded(RADIUS_MD)
+                        .px(SM)
+                        .gap(6.0)
+                        .items_center(),
+                )
+                .children(|ui| {
+                    ui.icon(IconName::Search)
+                        .size(12.0)
+                        .text_color(t.on_surface_muted);
+                    ui.key("compose_picker_search", |ui| {
+                        ui.text_input(&mut state.contact_picker_query)
+                            .unframed()
+                            .w_fill()
+                            .placeholder(i18n::compose_picker_placeholder(lang));
+                    });
+                });
+
+                if ui
+                    .button("")
+                    .icon(IconName::Close)
+                    .icon_only()
+                    .tooltip(i18n::compose_contacts_tip(lang))
+                    .ghost()
+                    .small()
+                    .clicked()
+                {
+                    state.show_contact_picker = false;
+                }
+            });
+
+        ui.scroll()
+            .scrollbar(Scrollbar::Auto)
+            .w_fill()
+            .h_fill()
+            .children(|ui| {
+                if list.is_empty() {
+                    ui.text(i18n::compose_picker_empty(lang))
+                        .text_size(LABEL_SM)
+                        .text_color(t.on_surface_muted);
+                } else {
+                    ui.column().w_fill().gap(2.0).children(|ui| {
+                        for contact in list {
+                            let formatted = format_contact_recipient(contact);
+                            let ((), row_resp) = ui
+                                .container(
+                                    Style::row()
+                                        .w_fill()
+                                        .h(30.0)
+                                        .rounded(RADIUS_MD)
+                                        .px(SM)
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(SM),
+                                )
+                                .hover(|s| s.bg(t.nav_hover_bg))
+                                .children_with_response(|ui| {
+                                    ui.row().items_center().gap(SM).children(|ui| {
+                                        if contact.is_favorite {
+                                            ui.icon(IconName::Star)
+                                                .size(11.0)
+                                                .text_color(t.primary);
+                                        }
+                                        let label = if contact.name.trim().is_empty() {
+                                            contact.email.as_str()
+                                        } else {
+                                            contact.name.as_str()
+                                        };
+                                        ui.text(label)
+                                            .text_size(LABEL_SM)
+                                            .font_medium()
+                                            .text_color(t.on_surface);
+                                        ui.text(&contact.email)
+                                            .text_size(11.0)
+                                            .mono()
+                                            .text_color(t.on_surface_muted);
+                                    });
+                                    if !contact.company.trim().is_empty() {
+                                        ui.text(&contact.company)
+                                            .text_size(11.0)
+                                            .text_color(t.on_surface_muted);
+                                    }
+                                });
+                            if row_resp.clicked() {
+                                append_recipient_entry(state.active_field_mut(), &formatted);
+                            }
+                        }
+                    });
+                }
+            });
+    });
+}
+
+fn render_signature_selector_panel(
+    ui: &mut Ui<'_>,
+    t: Theme,
+    lang: Lang,
+    signatures: &[EmailSignature],
+    state: &mut ComposeModalState,
+) {
+    ui.container(
+        Style::column()
+            .w_fill()
+            .h(112.0)
+            .bg(t.modal_surface)
+            .border(1.0, t.card_selected_border)
+            .rounded(RADIUS_LG)
+            .p(SM)
+            .gap(XS),
+    )
+    .children(|ui| {
+        ui.scroll()
+            .scrollbar(Scrollbar::Auto)
+            .w_fill()
+            .h_fill()
+            .children(|ui| {
+                ui.column().w_fill().gap(2.0).children(|ui| {
+                    let none_selected = state.selected_signature_id.is_none();
+                    let ((), none_resp) = ui
+                        .container(
+                            Style::row()
+                                .w_fill()
+                                .h(30.0)
+                                .when(none_selected, |s| s.bg(t.nav_active_bg))
+                                .rounded(RADIUS_MD)
+                                .px(SM)
+                                .items_center(),
+                        )
+                        .hover(|s| s.bg(t.nav_hover_bg))
+                        .children_with_response(|ui| {
+                            ui.text(i18n::compose_signature_none(lang))
+                                .text_size(LABEL_SM)
+                                .text_color(t.on_surface_muted);
+                        });
+                    if none_resp.clicked() {
+                        state.apply_signature(None);
+                        state.show_signature_menu = false;
+                    }
+
+                    for sig in signatures {
+                        let active = state.selected_signature_id.as_deref() == Some(sig.id.as_str());
+                        let ((), sig_resp) = ui
+                            .container(
+                                Style::row()
+                                    .w_fill()
+                                    .h(30.0)
+                                    .when(active, |s| s.bg(t.nav_active_bg))
+                                    .rounded(RADIUS_MD)
+                                    .px(SM)
+                                    .items_center()
+                                    .justify_between(),
+                            )
+                            .hover(|s| s.bg(t.nav_hover_bg))
+                            .children_with_response(|ui| {
+                                ui.text(&sig.name)
+                                    .text_size(LABEL_SM)
+                                    .font_medium()
+                                    .text_color(t.on_surface);
+                                if sig.is_default {
+                                    ui.text(i18n::signatures_default_badge(lang))
+                                        .text_size(10.0)
+                                        .text_color(t.primary);
+                                }
+                            });
+                        if sig_resp.clicked() {
+                            state.apply_signature(Some(sig));
+                            state.show_signature_menu = false;
+                        }
+                    }
+                });
+            });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,5 +1397,61 @@ mod tests {
         assert_eq!(guess_mime_type("bundle.zip"), "application/zip");
         assert_eq!(guess_mime_type("unknown.xyz"), "application/octet-stream");
         assert_eq!(guess_mime_type("noext"), "application/octet-stream");
+    }
+
+    #[test]
+    fn apply_signature_inserts_swaps_and_removes_cleanly() {
+        let sig1 = EmailSignature {
+            id: "s1".to_string(),
+            name: "Work".to_string(),
+            body: "Regards,\nAlice".to_string(),
+            ..Default::default()
+        };
+        let sig2 = EmailSignature {
+            id: "s2".to_string(),
+            name: "Short".to_string(),
+            body: "Best,\nA.".to_string(),
+            ..Default::default()
+        };
+
+        let mut state = ComposeModalState::new("acc1".to_string());
+        state.body = "Hello team,".to_string();
+        state.apply_signature(Some(&sig1));
+        assert_eq!(state.body, "Hello team,\n\n-- \nRegards,\nAlice");
+
+        state.apply_signature(Some(&sig2));
+        assert_eq!(state.body, "Hello team,\n\n-- \nBest,\nA.");
+
+        state.apply_signature(None);
+        assert_eq!(state.body, "Hello team,");
+    }
+
+    #[test]
+    fn apply_signature_places_above_quoted_reply() {
+        let sig = EmailSignature {
+            id: "s1".to_string(),
+            name: "Work".to_string(),
+            body: "Alice".to_string(),
+            ..Default::default()
+        };
+        let mut state = ComposeModalState::new("acc1".to_string());
+        state.body = "Sounds good.\n\nOn Mon, Bob wrote:\n> Hi".to_string();
+        state.apply_signature(Some(&sig));
+        assert_eq!(
+            state.body,
+            "Sounds good.\n\n-- \nAlice\n\nOn Mon, Bob wrote:\n> Hi"
+        );
+    }
+
+    #[test]
+    fn replace_last_recipient_token_preserves_previous_entries() {
+        assert_eq!(
+            replace_last_recipient_token("ali", "Alice <alice@example.com>"),
+            "Alice <alice@example.com>, "
+        );
+        assert_eq!(
+            replace_last_recipient_token("Bob <bob@x.com>, ali", "Alice <alice@example.com>"),
+            "Bob <bob@x.com>, Alice <alice@example.com>, "
+        );
     }
 }

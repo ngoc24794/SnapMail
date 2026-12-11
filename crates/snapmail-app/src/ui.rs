@@ -22,9 +22,10 @@ use crate::compose_modal::{
     render_compose_modal, spawn_pick_files_dialog, spawn_save_file_dialog, ComposeModalAction,
     ComposeModalState,
 };
+use crate::i18n::Lang;
 use crate::icons::SoftIcons;
 use crate::settings_modal::{
-    render_settings_modal, SettingsModalState, SettingsRenderCtx, SettingsTab,
+    render_settings_modal, SettingsModalAction, SettingsModalState, SettingsRenderCtx, SettingsTab,
 };
 use crate::theme::{
     parse_hex_color, Theme, BODY_MD, BODY_SM, HEADLINE_LG, LABEL_PALETTE, LABEL_SM, LG,
@@ -148,12 +149,6 @@ pub(crate) enum ListFilterPill {
     All,
     Unread,
     Attachments,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Lang {
-    En,
-    Vi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -503,6 +498,7 @@ impl SnapMailApp {
             attachments,
             attachment_paths,
             status,
+            ..ComposeModalState::new(draft.account_id.clone())
         });
     }
 
@@ -4093,7 +4089,10 @@ impl SnapMailApp {
             ui,
             self.theme,
             self.lang,
+            self.account_display_name.as_deref().unwrap_or(""),
             &self.account_email,
+            &[],
+            &[],
             &mut modal,
             self.is_sending,
         );
@@ -4423,7 +4422,7 @@ impl App for SnapMailApp {
         }
 
         if let Some(ref worker) = self.worker {
-            render_settings_modal(
+            let settings_action = render_settings_modal(
                 ui,
                 &mut self.settings_modal,
                 &SettingsRenderCtx {
@@ -4432,10 +4431,23 @@ impl App for SnapMailApp {
                     folders: &self.folders,
                     labels: &self.labels,
                     rules: &self.rules,
+                    signatures: &[],
                     worker,
                     data_dir_display: self.data_dir_display.as_deref(),
                 },
             );
+            match settings_action {
+                SettingsModalAction::None => {}
+                SettingsModalAction::SaveSignature(sig) => {
+                    self.send_cmd(AppCommand::SaveSignature(sig));
+                }
+                SettingsModalAction::DeleteSignature(id) => {
+                    self.send_cmd(AppCommand::DeleteSignature(id));
+                }
+                SettingsModalAction::ReorderRules(ids) => {
+                    self.send_cmd(AppCommand::ReorderRules(ids));
+                }
+            }
         }
         if let Some(is_dark) = self.settings_modal.pending_theme_is_dark.take() {
             self.theme = if is_dark {

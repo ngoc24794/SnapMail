@@ -1,0 +1,360 @@
+#![allow(dead_code)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lang {
+    En,
+    Vi,
+}
+
+#[inline]
+pub(crate) fn tr(lang: Lang, en: &'static str, vi: &'static str) -> &'static str {
+    match lang {
+        Lang::En => en,
+        Lang::Vi => vi,
+    }
+}
+
+pub(crate) fn contacts_title(lang: Lang) -> &'static str {
+    tr(lang, "Contacts", "Sổ liên lạc")
+}
+
+pub(crate) fn contacts_close_tip(lang: Lang) -> &'static str {
+    tr(lang, "Close contacts", "Đóng sổ liên lạc")
+}
+
+pub(crate) fn contacts_search_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "Search contacts...", "Tìm liên hệ...")
+}
+
+pub(crate) fn contacts_all_pill(lang: Lang) -> &'static str {
+    tr(lang, "All", "Tất cả")
+}
+
+pub(crate) fn contacts_favorites_pill(lang: Lang) -> &'static str {
+    tr(lang, "Favorites", "Yêu thích")
+}
+
+pub(crate) fn contacts_new_btn(lang: Lang) -> &'static str {
+    tr(lang, "New Contact", "Thêm liên hệ")
+}
+
+pub(crate) fn contacts_import_btn(lang: Lang) -> &'static str {
+    tr(lang, "Import from Mail", "Nhập từ thư")
+}
+
+pub(crate) fn contacts_import_tip(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Harvest contacts from existing sent and received emails",
+        "Thu thập liên hệ từ thư đã gửi và đã nhận",
+    )
+}
+
+pub(crate) fn contacts_empty_list(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "No contacts yet. Click + New Contact or Import from Mail.",
+        "Chưa có liên hệ. Nhấn + Thêm liên hệ hoặc Nhập từ thư.",
+    )
+}
+
+pub(crate) fn contacts_editor_new_title(lang: Lang) -> &'static str {
+    tr(lang, "New Contact", "Liên hệ mới")
+}
+
+pub(crate) fn contacts_editor_edit_title(lang: Lang) -> &'static str {
+    tr(lang, "Contact Details", "Chi tiết liên hệ")
+}
+
+pub(crate) fn contacts_name_label(lang: Lang) -> &'static str {
+    tr(lang, "Name", "Họ tên")
+}
+
+pub(crate) fn contacts_name_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "Nguyen Van A", "Nguyễn Văn A")
+}
+
+pub(crate) fn contacts_email_label(lang: Lang) -> &'static str {
+    tr(lang, "Email", "Email")
+}
+
+pub(crate) fn contacts_email_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "name@company.com", "ten@congty.com")
+}
+
+pub(crate) fn contacts_company_label(lang: Lang) -> &'static str {
+    tr(lang, "Company", "Công ty")
+}
+
+pub(crate) fn contacts_company_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "Organization or team...", "Công ty hoặc phòng ban...")
+}
+
+pub(crate) fn contacts_notes_label(lang: Lang) -> &'static str {
+    tr(lang, "Notes", "Ghi chú")
+}
+
+pub(crate) fn contacts_notes_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "Optional notes...", "Ghi chú thêm...")
+}
+
+pub(crate) fn contacts_favorite_toggle(lang: Lang) -> &'static str {
+    tr(lang, "Mark as favorite contact", "Đánh dấu liên hệ yêu thích")
+}
+
+pub(crate) fn contacts_save_btn(lang: Lang) -> &'static str {
+    tr(lang, "Save Contact", "Lưu liên hệ")
+}
+
+pub(crate) fn contacts_delete_btn(lang: Lang) -> &'static str {
+    tr(lang, "Delete", "Xóa")
+}
+
+pub(crate) fn contacts_compose_btn(lang: Lang) -> &'static str {
+    tr(lang, "Compose Email", "Soạn thư")
+}
+
+pub(crate) fn contacts_compose_tip(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Open Compose window addressed to this contact",
+        "Mở cửa sổ soạn thư gửi cho liên hệ này",
+    )
+}
+
+pub(crate) fn contacts_email_required_err(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Please enter a valid email address.",
+        "Vui lòng nhập địa chỉ email hợp lệ.",
+    )
+}
+
+pub(crate) fn contacts_saved_msg(lang: Lang, label: &str) -> String {
+    match lang {
+        Lang::En => format!("Saved contact '{label}'."),
+        Lang::Vi => format!("Đã lưu liên hệ '{label}'."),
+    }
+}
+
+pub(crate) fn contacts_harvested_msg(lang: Lang, count: usize) -> String {
+    match lang {
+        Lang::En => format!("Imported {count} contacts from mail history."),
+        Lang::Vi => format!("Đã nhập {count} liên hệ từ lịch sử thư."),
+    }
+}
+
+pub(crate) fn contacts_uses_pill(lang: Lang, count: u32) -> String {
+    match lang {
+        Lang::En => format!("{count}×"),
+        Lang::Vi => format!("{count}×"),
+    }
+}
+
+pub(crate) fn compose_title(lang: Lang) -> &'static str {
+    tr(lang, "New Message", "Soạn thư mới")
+}
+
+pub(crate) fn compose_close_tip(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Close compose dialog (Esc)",
+        "Đóng hộp thoại soạn thư (Esc)",
+    )
+}
+
+pub(crate) fn compose_from_prefix(lang: Lang) -> &'static str {
+    tr(lang, "From:", "Từ:")
+}
+
+pub(crate) fn compose_to_label(lang: Lang) -> &'static str {
+    tr(lang, "To", "Đến")
+}
+
+pub(crate) fn compose_subject_label(lang: Lang) -> &'static str {
+    tr(lang, "Subject", "Tiêu đề")
+}
+
+pub(crate) fn compose_to_placeholder(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Type name or email, comma-separated...",
+        "Nhập tên hoặc email, cách nhau bởi dấu phẩy...",
+    )
+}
+
+pub(crate) fn compose_subject_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "Add a subject...", "Nhập tiêu đề...")
+}
+
+pub(crate) fn compose_body_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "Write your message...", "Nhập nội dung thư...")
+}
+
+pub(crate) fn compose_contacts_btn(lang: Lang) -> &'static str {
+    tr(lang, "Contacts", "Danh bạ")
+}
+
+pub(crate) fn compose_contacts_tip(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Pick recipients from your Contacts",
+        "Chọn người nhận từ sổ liên lạc",
+    )
+}
+
+pub(crate) fn compose_picker_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "Filter contacts...", "Lọc liên hệ...")
+}
+
+pub(crate) fn compose_picker_empty(lang: Lang) -> &'static str {
+    tr(lang, "No matching contacts", "Không tìm thấy liên hệ")
+}
+
+pub(crate) fn compose_attach_btn(lang: Lang) -> &'static str {
+    tr(lang, "Attach Files", "Đính kèm tệp")
+}
+
+pub(crate) fn compose_remove_att_tip(lang: Lang) -> &'static str {
+    tr(lang, "Remove attachment", "Gỡ tệp đính kèm")
+}
+
+pub(crate) fn compose_signature_prefix(lang: Lang) -> &'static str {
+    tr(lang, "Signature:", "Chữ ký:")
+}
+
+pub(crate) fn compose_signature_none(lang: Lang) -> &'static str {
+    tr(lang, "None", "Không có")
+}
+
+pub(crate) fn compose_signature_tip(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Switch or remove email signature",
+        "Chọn hoặc bỏ chữ ký thư",
+    )
+}
+
+pub(crate) fn compose_send_btn(lang: Lang, is_sending: bool) -> &'static str {
+    match (is_sending, lang) {
+        (true, Lang::En) => "Sending...",
+        (true, Lang::Vi) => "Đang gửi...",
+        (false, Lang::En) => "Send",
+        (false, Lang::Vi) => "Gửi",
+    }
+}
+
+pub(crate) fn compose_save_draft_btn(lang: Lang) -> &'static str {
+    tr(lang, "Save Draft", "Lưu nháp")
+}
+
+pub(crate) fn compose_draft_saved_badge(lang: Lang) -> &'static str {
+    tr(lang, "Saved", "Đã lưu")
+}
+
+pub(crate) fn compose_discard_btn(lang: Lang) -> &'static str {
+    tr(lang, "Discard", "Hủy bỏ")
+}
+
+pub(crate) fn compose_ready_label(lang: Lang) -> &'static str {
+    tr(lang, "Draft ready · Esc to close", "Sẵn sàng · Esc để đóng")
+}
+
+pub(crate) fn settings_signatures_tab(lang: Lang) -> &'static str {
+    tr(lang, "Signatures", "Chữ ký")
+}
+
+pub(crate) fn signatures_header_subtitle(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Create reusable email signatures and choose when they insert automatically",
+        "Tạo chữ ký email dùng lại và chọn thời điểm tự động chèn",
+    )
+}
+
+pub(crate) fn signatures_new_btn(lang: Lang) -> &'static str {
+    tr(lang, "New Signature", "Tạo chữ ký")
+}
+
+pub(crate) fn signatures_empty_list(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "No signatures yet. Click + New Signature to create one.",
+        "Chưa có chữ ký. Nhấn + Tạo chữ ký để thêm mới.",
+    )
+}
+
+pub(crate) fn signatures_default_badge(lang: Lang) -> &'static str {
+    tr(lang, "Default", "Mặc định")
+}
+
+pub(crate) fn signatures_new_badge(lang: Lang) -> &'static str {
+    tr(lang, "New", "Thư mới")
+}
+
+pub(crate) fn signatures_reply_badge(lang: Lang) -> &'static str {
+    tr(lang, "Reply", "Trả lời")
+}
+
+pub(crate) fn signatures_name_label(lang: Lang) -> &'static str {
+    tr(lang, "Signature Name", "Tên chữ ký")
+}
+
+pub(crate) fn signatures_name_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "Work / Personal...", "Công việc / Cá nhân...")
+}
+
+pub(crate) fn signatures_set_default(lang: Lang) -> &'static str {
+    tr(lang, "Set as default signature", "Đặt làm chữ ký mặc định")
+}
+
+pub(crate) fn signatures_include_new(lang: Lang) -> &'static str {
+    tr(lang, "Auto-insert on new emails", "Tự động chèn khi soạn thư mới")
+}
+
+pub(crate) fn signatures_include_reply(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Auto-insert on replies & forwards",
+        "Tự động chèn khi trả lời & chuyển tiếp",
+    )
+}
+
+pub(crate) fn signatures_body_label(lang: Lang) -> &'static str {
+    tr(lang, "Signature Body", "Nội dung chữ ký")
+}
+
+pub(crate) fn signatures_body_placeholder(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Best regards,\nYour Name\nTitle · Company",
+        "Trân trọng,\nHọ và tên\nChức danh · Công ty",
+    )
+}
+
+pub(crate) fn signatures_preview_label(lang: Lang) -> &'static str {
+    tr(lang, "Live Preview", "Xem trước")
+}
+
+pub(crate) fn signatures_save_btn(lang: Lang) -> &'static str {
+    tr(lang, "Save Signature", "Lưu chữ ký")
+}
+
+pub(crate) fn signatures_delete_btn(lang: Lang) -> &'static str {
+    tr(lang, "Delete", "Xóa")
+}
+
+pub(crate) fn signatures_name_required_err(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Signature name cannot be empty.",
+        "Tên chữ ký không được để trống.",
+    )
+}
+
+pub(crate) fn signatures_saved_msg(lang: Lang, name: &str) -> String {
+    match lang {
+        Lang::En => format!("Saved signature '{name}'."),
+        Lang::Vi => format!("Đã lưu chữ ký '{name}'."),
+    }
+}
