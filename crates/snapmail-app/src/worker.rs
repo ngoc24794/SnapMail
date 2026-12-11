@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use cpui::Waker;
 use snapmail_core::{
@@ -15,8 +16,8 @@ use snapmail_mime::{
 use snapmail_pop3::{Pop3Client, Pop3Config, Pop3Security, Pop3TlsBackend, DEFAULT_POP3S_PORT};
 use snapmail_smtp::{SmtpClient, SmtpConfig, SmtpSecurity, SmtpTlsBackend};
 use snapmail_storage::{
-    compute_sha256_hex, load_keyring_password_for_account, store_keyring_password_for_account,
-    sync_account, MailStore,
+    compute_sha256_hex, load_keyring_password_for_account, parse_email_addresses,
+    store_keyring_password_for_account, sync_account, MailStore,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -83,9 +84,8 @@ impl WorkerHandle {
 pub fn load_startup_account_info() -> Option<Account> {
     let data_dir = resolve_data_dir();
     let db_path = data_dir.join("snapmail.db");
-    let blobs_dir = data_dir.join("blobs");
-    if let Ok(store) = MailStore::open(&db_path, &blobs_dir) {
-        if let Ok(Some(acc)) = select_active_account(&store) {
+    if let Some(snapshot) = MailStore::read_startup_snapshot(&db_path) {
+        if let Some(acc) = snapshot.active_account {
             if acc.email != "demo@snapmail.local" {
                 return Some(acc);
             }
@@ -244,6 +244,7 @@ async fn run_worker(
     event_tx: UnboundedSender<WorkerEvent>,
     waker: Waker,
 ) {
+    prune_stale_temp_files();
     let data_dir = resolve_data_dir();
     if let Err(e) = fs::create_dir_all(&data_dir) {
         emit(&event_tx, &waker, AppEvent::Error(e.to_string()));
@@ -283,6 +284,12 @@ async fn run_worker(
     }
     if let Ok(drafts) = store.list_drafts(Some(&active_account.id)) {
         emit(&event_tx, &waker, AppEvent::DraftsLoaded(drafts));
+    }
+    if let Ok(signatures) = store.list_signatures(Some(&active_account.id)) {
+        emit(&event_tx, &waker, AppEvent::SignaturesLoaded(signatures));
+    }
+    if let Ok(contacts) = store.list_contacts(None) {
+        emit(&event_tx, &waker, AppEvent::ContactsLoaded(contacts));
     }
 
     let mut current_filter = MessageFilter {
@@ -513,15 +520,16 @@ async fn run_worker(
                                 }
                             }
                         }
+                        let _ = store.set_app_setting("active_account_id", &saved.id);
+                        if let Ok(accounts) = store.list_accounts() {
+                            if let Some(acc) = accounts.into_iter().find(|a| a.id == saved.id) {
+                                active_account = acc;
+                            }
+                        }
                         if let Some(err) = keyring_err {
+                            emit(&event_tx, &waker, AppEvent::AccountSettingsLoaded(saved));
                             emit(&event_tx, &waker, AppEvent::Error(err.to_string()));
                         } else {
-                            let _ = store.set_app_setting("active_account_id", &saved.id);
-                            if let Ok(accounts) = store.list_accounts() {
-                                if let Some(acc) = accounts.into_iter().find(|a| a.id == saved.id) {
-                                    active_account = acc;
-                                }
-                            }
                             emit(&event_tx, &waker, AppEvent::AccountSettingsSaved(saved));
                         }
                     }
@@ -707,7 +715,8 @@ async fn run_worker(
                 Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
             },
             AppCommand::SaveRule(rule) => match store.save_rule(&rule) {
-                Ok(_) => {
+                Ok(saved_rule) => {
+                    emit(&event_tx, &waker, AppEvent::RuleSaved(saved_rule));
                     if let Ok(rules) = store.list_rules() {
                         emit(&event_tx, &waker, AppEvent::RulesLoaded(rules));
                     }
@@ -801,14 +810,72 @@ async fn run_worker(
                     }
                 }
             }
-            AppCommand::ReorderRules(_)
-            | AppCommand::LoadSignatures
-            | AppCommand::SaveSignature(_)
-            | AppCommand::DeleteSignature(_)
-            | AppCommand::LoadContacts { .. }
-            | AppCommand::SaveContact(_)
-            | AppCommand::DeleteContact(_)
-            | AppCommand::HarvestContactsFromMessages => {}
+            AppCommand::ReorderRules(ordered_ids) => match store.reorder_rules(&ordered_ids) {
+                Ok(()) => {
+                    if let Ok(rules) = store.list_rules() {
+                        emit(&event_tx, &waker, AppEvent::RulesLoaded(rules));
+                    }
+                }
+                Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
+            },
+            AppCommand::LoadSignatures => match store.list_signatures(Some(&active_account.id)) {
+                Ok(sigs) => emit(&event_tx, &waker, AppEvent::SignaturesLoaded(sigs)),
+                Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
+            },
+            AppCommand::SaveSignature(mut sig) => {
+                if sig.account_id.trim().is_empty() {
+                    sig.account_id = active_account.id.clone();
+                }
+                match store.upsert_signature(&sig) {
+                    Ok(saved) => {
+                        emit(&event_tx, &waker, AppEvent::SignatureSaved(saved));
+                        if let Ok(sigs) = store.list_signatures(Some(&active_account.id)) {
+                            emit(&event_tx, &waker, AppEvent::SignaturesLoaded(sigs));
+                        }
+                    }
+                    Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
+                }
+            }
+            AppCommand::DeleteSignature(id) => match store.delete_signature(&id) {
+                Ok(()) => {
+                    if let Ok(sigs) = store.list_signatures(Some(&active_account.id)) {
+                        emit(&event_tx, &waker, AppEvent::SignaturesLoaded(sigs));
+                    }
+                }
+                Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
+            },
+            AppCommand::LoadContacts { query } => match store.list_contacts(query.as_deref()) {
+                Ok(contacts) => emit(&event_tx, &waker, AppEvent::ContactsLoaded(contacts)),
+                Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
+            },
+            AppCommand::SaveContact(contact) => match store.upsert_contact(&contact) {
+                Ok(saved) => {
+                    emit(&event_tx, &waker, AppEvent::ContactSaved(saved));
+                    if let Ok(contacts) = store.list_contacts(None) {
+                        emit(&event_tx, &waker, AppEvent::ContactsLoaded(contacts));
+                    }
+                }
+                Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
+            },
+            AppCommand::DeleteContact(id) => match store.delete_contact(&id) {
+                Ok(()) => {
+                    if let Ok(contacts) = store.list_contacts(None) {
+                        emit(&event_tx, &waker, AppEvent::ContactsLoaded(contacts));
+                    }
+                }
+                Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
+            },
+            AppCommand::HarvestContactsFromMessages => {
+                match store.harvest_contacts_from_messages(Some(&active_account.id)) {
+                    Ok(added) => {
+                        emit(&event_tx, &waker, AppEvent::ContactsHarvested(added));
+                        if let Ok(contacts) = store.list_contacts(None) {
+                            emit(&event_tx, &waker, AppEvent::ContactsLoaded(contacts));
+                        }
+                    }
+                    Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
+                }
+            }
         }
     }
 }
@@ -836,12 +903,23 @@ fn handle_internal_event(
                     for msg in new_msgs {
                         emit(event_tx, waker, AppEvent::NewMessage(msg));
                     }
+                    if count > 0 {
+                        if let Ok(added) =
+                            store.harvest_contacts_from_messages(Some(active_account_id))
+                        {
+                            if added > 0 {
+                                if let Ok(contacts) = store.list_contacts(None) {
+                                    emit(event_tx, waker, AppEvent::ContactsLoaded(contacts));
+                                }
+                            }
+                        }
+                    }
                     emit(event_tx, waker, AppEvent::SyncFinished(count));
                     emit_messages_and_counts(store, event_tx, waker, current_filter, active_account_id);
                 }
                 Err(e) => {
                     emit_messages_and_counts(store, event_tx, waker, current_filter, active_account_id);
-                    emit(event_tx, waker, AppEvent::Error(e.to_string()));
+                    emit(event_tx, waker, AppEvent::SyncError(e.to_string()));
                 }
             }
         }
@@ -868,6 +946,14 @@ fn handle_internal_event(
                 if let Some(id) = draft_id {
                     let _ = store.delete_draft(&id);
                     emit(event_tx, waker, AppEvent::DraftDiscarded(id));
+                }
+                for addr_str in message.to.iter().chain(message.cc.iter()) {
+                    for (name, email) in parse_email_addresses(addr_str) {
+                        let _ = store.touch_or_insert_contact(&name, &email, true);
+                    }
+                }
+                if let Ok(contacts) = store.list_contacts(None) {
+                    emit(event_tx, waker, AppEvent::ContactsLoaded(contacts));
                 }
                 emit(
                     event_tx,
@@ -1313,6 +1399,49 @@ fn sanitize_attachment_filename(raw: &str) -> String {
         format!("_{trimmed}")
     } else {
         trimmed.to_string()
+    }
+}
+
+fn is_older_than(meta: &fs::Metadata, max_age: Duration) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+        .map(|age| age >= max_age)
+        .unwrap_or(false)
+}
+
+fn prune_stale_temp_files() {
+    let temp_dir = env::temp_dir();
+    let max_age = Duration::from_secs(3600);
+
+    if let Ok(entries) = fs::read_dir(&temp_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with("snapmail-preview-") && name_str.ends_with(".html") {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() && is_older_than(&meta, max_age) {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+
+    let att_dir = temp_dir.join("snapmail-attachments");
+    if let Ok(entries) = fs::read_dir(&att_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if is_older_than(&meta, max_age) {
+                    if meta.is_dir() {
+                        let _ = fs::remove_dir_all(&path);
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
     }
 }
 
