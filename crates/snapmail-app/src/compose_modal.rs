@@ -23,6 +23,8 @@ fn soft_icons() -> &'static SoftIcons {
 pub struct ComposeModalState {
     pub draft_id: Option<String>,
     pub account_id: String,
+    pub reply_to_message_id: Option<String>,
+    pub mode: String,
     pub to_addrs: String,
     pub cc_addrs: String,
     pub bcc_addrs: String,
@@ -31,6 +33,7 @@ pub struct ComposeModalState {
     pub subject: String,
     pub body: String,
     pub attachments: Vec<OutgoingAttachment>,
+    pub attachment_paths: Vec<String>,
     pub status: Option<(bool, String)>,
 }
 
@@ -39,6 +42,8 @@ impl ComposeModalState {
         Self {
             draft_id: None,
             account_id,
+            reply_to_message_id: None,
+            mode: "compose".to_string(),
             to_addrs: String::new(),
             cc_addrs: String::new(),
             bcc_addrs: String::new(),
@@ -47,6 +52,7 @@ impl ComposeModalState {
             subject: String::new(),
             body: String::new(),
             attachments: Vec::new(),
+            attachment_paths: Vec::new(),
             status: None,
         }
     }
@@ -103,7 +109,9 @@ pub fn guess_mime_type(filename: &str) -> &'static str {
     }
 }
 
-pub fn load_outgoing_attachments(paths: &[PathBuf]) -> (Vec<OutgoingAttachment>, Vec<String>) {
+pub fn load_outgoing_attachments_with_paths(
+    paths: &[PathBuf],
+) -> (Vec<(OutgoingAttachment, String)>, Vec<String>) {
     let mut loaded = Vec::new();
     let mut errors = Vec::new();
     for path in paths {
@@ -115,17 +123,26 @@ pub fn load_outgoing_attachments(paths: &[PathBuf]) -> (Vec<OutgoingAttachment>,
         match fs::read(path) {
             Ok(bytes) => {
                 let content_type = guess_mime_type(&filename).to_string();
-                loaded.push(OutgoingAttachment {
-                    filename,
-                    content_type,
-                    bytes,
-                });
+                loaded.push((
+                    OutgoingAttachment {
+                        filename,
+                        content_type,
+                        bytes,
+                    },
+                    path.to_string_lossy().to_string(),
+                ));
             }
             Err(err) => {
                 errors.push(format!("{filename}: {err}"));
             }
         }
     }
+    (loaded, errors)
+}
+
+pub fn load_outgoing_attachments(paths: &[PathBuf]) -> (Vec<OutgoingAttachment>, Vec<String>) {
+    let (with_paths, errors) = load_outgoing_attachments_with_paths(paths);
+    let loaded = with_paths.into_iter().map(|(att, _)| att).collect();
     (loaded, errors)
 }
 
@@ -805,6 +822,9 @@ pub fn render_compose_modal(
     if let Some(idx) = remove_att_idx {
         if idx < state.attachments.len() {
             state.attachments.remove(idx);
+        }
+        if idx < state.attachment_paths.len() {
+            state.attachment_paths.remove(idx);
         }
     }
 

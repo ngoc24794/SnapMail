@@ -82,7 +82,14 @@ pub struct SettingsModalState {
     renaming_folder_name: String,
     new_label_name: String,
     new_label_color: String,
+    editing_label_id: Option<String>,
+    editing_label_name: String,
+    editing_label_color: String,
     folders_banner: Option<StatusBanner>,
+
+    // General tab pending changes (synced to SnapMailApp)
+    pub pending_theme_is_dark: Option<bool>,
+    pub pending_lang_is_vi: Option<bool>,
 }
 
 impl Default for SettingsModalState {
@@ -135,7 +142,13 @@ impl SettingsModalState {
             renaming_folder_name: String::new(),
             new_label_name: String::new(),
             new_label_color: LABEL_PALETTE[0].to_string(),
+            editing_label_id: None,
+            editing_label_name: String::new(),
+            editing_label_color: LABEL_PALETTE[0].to_string(),
             folders_banner: None,
+
+            pending_theme_is_dark: None,
+            pending_lang_is_vi: None,
         }
     }
 
@@ -429,6 +442,7 @@ pub struct SettingsRenderCtx<'a> {
     pub labels: &'a [Label],
     pub rules: &'a [MailRule],
     pub worker: &'a WorkerHandle,
+    pub data_dir_display: Option<&'a str>,
 }
 
 pub fn parse_sender_list(raw: &str) -> Vec<String> {
@@ -2824,6 +2838,8 @@ fn render_folders_labels_tab(
                             .text_color(t.on_surface_muted);
                         } else {
                             for label in ctx.labels {
+                                let is_editing =
+                                    state.editing_label_id.as_deref() == Some(label.id.as_str());
                                 let base_color =
                                     parse_hex_color(&label.color_hex).unwrap_or(t.primary);
                                 let (pill_bg, pill_fg, pill_border) =
@@ -2842,43 +2858,147 @@ fn render_folders_labels_tab(
                                         .gap(SM),
                                 )
                                 .children(|ui| {
-                                    ui.row().items_center().gap(SM).children(|ui| {
-                                        if let Some(gem) = icons.label_gem(&label.color_hex) {
-                                            ui.image(gem).size(18.0, 18.0).alt(&label.name);
-                                        } else {
-                                            ui.container(
-                                                Style::default()
-                                                    .w(10.0)
-                                                    .h(10.0)
-                                                    .rounded(RADIUS_FULL)
-                                                    .bg(base_color),
-                                            );
-                                        }
-
-                                        ui.container(
-                                            Style::row()
-                                                .bg(pill_bg)
-                                                .border(1.0, pill_border)
-                                                .rounded(RADIUS_FULL)
-                                                .px(SM)
-                                                .py(2.0),
-                                        )
-                                        .children(|ui| {
-                                            ui.text(&label.name)
-                                                .text_size(LABEL_SM)
-                                                .font_semibold()
-                                                .text_color(pill_fg);
+                                    if is_editing {
+                                        ui.row().w_fill().items_center().gap(SM).children(|ui| {
+                                            ui.key(("edit_label_input", &label.id), |ui| {
+                                                render_control_input(
+                                                    ui,
+                                                    t,
+                                                    &mut state.editing_label_name,
+                                                    "",
+                                                    false,
+                                                    false,
+                                                );
+                                            });
+                                            ui.row().items_center().gap(4.0).children(|ui| {
+                                                for hex in LABEL_PALETTE {
+                                                    let swatch_col =
+                                                        parse_hex_color(hex).unwrap_or(t.primary);
+                                                    let selected = state
+                                                        .editing_label_color
+                                                        .eq_ignore_ascii_case(hex);
+                                                    let ((), sw_resp) = ui
+                                                        .container(
+                                                            Style::default()
+                                                                .w(16.0)
+                                                                .h(16.0)
+                                                                .rounded(RADIUS_FULL)
+                                                                .bg(swatch_col)
+                                                                .border(
+                                                                    if selected { 2.0 } else { 1.0 },
+                                                                    if selected {
+                                                                        t.on_surface
+                                                                    } else {
+                                                                        t.glass_border_subtle
+                                                                    },
+                                                                ),
+                                                        )
+                                                        .children_with_response(|_| {});
+                                                    if sw_resp.clicked() {
+                                                        state.editing_label_color =
+                                                            (*hex).to_string();
+                                                    }
+                                                }
+                                            });
+                                            if render_indigo_cta_button(
+                                                ui,
+                                                t,
+                                                if is_vi { "Lưu" } else { "Save" },
+                                                None,
+                                            ) {
+                                                let trimmed =
+                                                    state.editing_label_name.trim().to_string();
+                                                if !trimmed.is_empty() {
+                                                    ctx.worker.send(AppCommand::UpdateLabel {
+                                                        id: label.id.clone(),
+                                                        name: trimmed,
+                                                        color_hex: state
+                                                            .editing_label_color
+                                                            .clone(),
+                                                    });
+                                                }
+                                                state.editing_label_id = None;
+                                            }
+                                            if render_glass_pill_button(
+                                                ui,
+                                                t,
+                                                if is_vi { "Hủy" } else { "Cancel" },
+                                                None,
+                                                false,
+                                            ) {
+                                                state.editing_label_id = None;
+                                            }
                                         });
-                                    });
+                                    } else {
+                                        ui.row().items_center().gap(SM).children(|ui| {
+                                            if let Some(gem) = icons.label_gem(&label.color_hex) {
+                                                ui.image(gem).size(18.0, 18.0).alt(&label.name);
+                                            } else {
+                                                ui.container(
+                                                    Style::default()
+                                                        .w(10.0)
+                                                        .h(10.0)
+                                                        .rounded(RADIUS_FULL)
+                                                        .bg(base_color),
+                                                );
+                                            }
 
-                                    ui.row().items_center().gap(SM).children(|ui| {
-                                        ui.text(format!("{} msgs", label.message_count))
-                                            .text_size(MONO_SM)
-                                            .text_color(t.on_surface_muted)
-                                            .tabular_nums(true);
-
-                                        ui.container(Style::row().w(32.0).items_center().justify_end())
+                                            ui.container(
+                                                Style::row()
+                                                    .bg(pill_bg)
+                                                    .border(1.0, pill_border)
+                                                    .rounded(RADIUS_FULL)
+                                                    .px(SM)
+                                                    .py(2.0),
+                                            )
                                             .children(|ui| {
+                                                ui.text(&label.name)
+                                                    .text_size(LABEL_SM)
+                                                    .font_semibold()
+                                                    .text_color(pill_fg);
+                                            });
+                                        });
+
+                                        ui.row().items_center().gap(SM).children(|ui| {
+                                            ui.text(format!("{} msgs", label.message_count))
+                                                .text_size(MONO_SM)
+                                                .text_color(t.on_surface_muted)
+                                                .tabular_nums(true);
+
+                                            ui.container(
+                                                Style::row()
+                                                    .w(60.0)
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .gap(XS),
+                                            )
+                                            .children(|ui| {
+                                                ui.key(("edit_label_btn", &label.id), |ui| {
+                                                    let ((), edit_resp) = ui
+                                                        .container(
+                                                            Style::default()
+                                                                .w(26.0)
+                                                                .h(26.0)
+                                                                .rounded(RADIUS_DEFAULT)
+                                                                .bg(t.glass_pill)
+                                                                .border(1.0, t.glass_border_subtle)
+                                                                .center(),
+                                                        )
+                                                        .hover(|s| s.bg(t.nav_hover_bg))
+                                                        .children_with_response(|ui| {
+                                                            ui.icon(IconName::Edit)
+                                                                .size(13.0)
+                                                                .text_color(t.on_surface_muted);
+                                                        });
+                                                    if edit_resp.clicked() {
+                                                        state.editing_label_id =
+                                                            Some(label.id.clone());
+                                                        state.editing_label_name =
+                                                            label.name.clone();
+                                                        state.editing_label_color =
+                                                            label.color_hex.clone();
+                                                    }
+                                                });
                                                 ui.key(("delete_label_btn", &label.id), |ui| {
                                                     let ((), del_resp) = ui
                                                         .container(
@@ -2903,7 +3023,8 @@ fn render_folders_labels_tab(
                                                     }
                                                 });
                                             });
-                                    });
+                                        });
+                                    }
                                 });
                             }
                         }
@@ -2958,27 +3079,236 @@ fn render_general_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Setting
         .scrollbar(Scrollbar::Hover)
         .children(|ui| {
             ui.column().w_fill().p(XL).gap(MD).children(|ui| {
-                // Card 1: Appearance & Language
-                render_general_info_card(
-                    ui,
-                    t,
-                    if is_vi {
+                // Card 1: Appearance & Language (Interactive Controls)
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .bg(t.modal_card_bg)
+                        .border(1.0, t.glass_border_subtle)
+                        .rounded(RADIUS_LG)
+                        .p(14.0)
+                        .gap(SM),
+                )
+                .children(|ui| {
+                    ui.text(if is_vi {
                         "Giao diện & Ngôn ngữ"
                     } else {
                         "Appearance & Language"
-                    },
-                    &format!(
-                        "{}: {}  ·  {}: {}",
-                        if is_vi { "Chủ đề" } else { "Theme" },
-                        if t.is_dark {
-                            "Midnight Dark"
-                        } else {
-                            "macOS Light Glass"
-                        },
-                        if is_vi { "Ngôn ngữ" } else { "Language" },
-                        if is_vi { "Tiếng Việt" } else { "English" }
-                    ),
-                );
+                    })
+                    .text_size(TITLE_SM)
+                    .font_semibold()
+                    .text_color(t.on_surface);
+
+                    // Theme row
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(MD)
+                        .children(|ui| {
+                            ui.text(if is_vi { "Chủ đề" } else { "Theme" })
+                                .text_size(BODY_SM)
+                                .text_color(t.on_surface_muted);
+
+                            ui.row().items_center().gap(XS).children(|ui| {
+                                let light_active = !t.is_dark;
+                                let dark_active = t.is_dark;
+
+                                let ((), light_resp) = ui
+                                    .container(
+                                        Style::row()
+                                            .h(30.0)
+                                            .rounded(RADIUS_FULL)
+                                            .bg(if light_active {
+                                                t.nav_active_bg
+                                            } else {
+                                                t.glass_pill
+                                            })
+                                            .border(
+                                                1.0,
+                                                if light_active {
+                                                    t.nav_active_border
+                                                } else {
+                                                    t.glass_border_subtle
+                                                },
+                                            )
+                                            .px(MD)
+                                            .gap(6.0)
+                                            .items_center(),
+                                    )
+                                    .hover(|s| s.bg(t.nav_hover_bg))
+                                    .children_with_response(|ui| {
+                                        ui.icon(IconName::Sun).size(13).text_color(
+                                            if light_active {
+                                                t.on_primary_tint
+                                            } else {
+                                                t.on_surface_muted
+                                            },
+                                        );
+                                        ui.text(if is_vi { "Sáng" } else { "Light" })
+                                            .text_size(LABEL_SM)
+                                            .font_medium()
+                                            .text_color(if light_active {
+                                                t.on_primary_tint
+                                            } else {
+                                                t.on_surface
+                                            });
+                                    });
+                                if light_resp.clicked() && t.is_dark {
+                                    state.pending_theme_is_dark = Some(false);
+                                    ctx.worker.send(AppCommand::SaveAppSetting {
+                                        key: "theme".to_string(),
+                                        value: "light".to_string(),
+                                    });
+                                }
+
+                                let ((), dark_resp) = ui
+                                    .container(
+                                        Style::row()
+                                            .h(30.0)
+                                            .rounded(RADIUS_FULL)
+                                            .bg(if dark_active {
+                                                t.nav_active_bg
+                                            } else {
+                                                t.glass_pill
+                                            })
+                                            .border(
+                                                1.0,
+                                                if dark_active {
+                                                    t.nav_active_border
+                                                } else {
+                                                    t.glass_border_subtle
+                                                },
+                                            )
+                                            .px(MD)
+                                            .gap(6.0)
+                                            .items_center(),
+                                    )
+                                    .hover(|s| s.bg(t.nav_hover_bg))
+                                    .children_with_response(|ui| {
+                                        ui.icon(IconName::Moon).size(13).text_color(
+                                            if dark_active {
+                                                t.on_primary_tint
+                                            } else {
+                                                t.on_surface_muted
+                                            },
+                                        );
+                                        ui.text(if is_vi { "Tối" } else { "Dark" })
+                                            .text_size(LABEL_SM)
+                                            .font_medium()
+                                            .text_color(if dark_active {
+                                                t.on_primary_tint
+                                            } else {
+                                                t.on_surface
+                                            });
+                                    });
+                                if dark_resp.clicked() && !t.is_dark {
+                                    state.pending_theme_is_dark = Some(true);
+                                    ctx.worker.send(AppCommand::SaveAppSetting {
+                                        key: "theme".to_string(),
+                                        value: "dark".to_string(),
+                                    });
+                                }
+                            });
+                        });
+
+                    // Language row
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(MD)
+                        .children(|ui| {
+                            ui.text(if is_vi { "Ngôn ngữ" } else { "Language" })
+                                .text_size(BODY_SM)
+                                .text_color(t.on_surface_muted);
+
+                            ui.row().items_center().gap(XS).children(|ui| {
+                                let en_active = !is_vi;
+                                let vi_active = is_vi;
+
+                                let ((), en_resp) = ui
+                                    .container(
+                                        Style::row()
+                                            .h(30.0)
+                                            .rounded(RADIUS_FULL)
+                                            .bg(if en_active {
+                                                t.nav_active_bg
+                                            } else {
+                                                t.glass_pill
+                                            })
+                                            .border(
+                                                1.0,
+                                                if en_active {
+                                                    t.nav_active_border
+                                                } else {
+                                                    t.glass_border_subtle
+                                                },
+                                            )
+                                            .px(MD)
+                                            .items_center(),
+                                    )
+                                    .hover(|s| s.bg(t.nav_hover_bg))
+                                    .children_with_response(|ui| {
+                                        ui.text("English")
+                                            .text_size(LABEL_SM)
+                                            .font_medium()
+                                            .text_color(if en_active {
+                                                t.on_primary_tint
+                                            } else {
+                                                t.on_surface
+                                            });
+                                    });
+                                if en_resp.clicked() && is_vi {
+                                    state.pending_lang_is_vi = Some(false);
+                                    ctx.worker.send(AppCommand::SaveAppSetting {
+                                        key: "lang".to_string(),
+                                        value: "en".to_string(),
+                                    });
+                                }
+
+                                let ((), vi_resp) = ui
+                                    .container(
+                                        Style::row()
+                                            .h(30.0)
+                                            .rounded(RADIUS_FULL)
+                                            .bg(if vi_active {
+                                                t.nav_active_bg
+                                            } else {
+                                                t.glass_pill
+                                            })
+                                            .border(
+                                                1.0,
+                                                if vi_active {
+                                                    t.nav_active_border
+                                                } else {
+                                                    t.glass_border_subtle
+                                                },
+                                            )
+                                            .px(MD)
+                                            .items_center(),
+                                    )
+                                    .hover(|s| s.bg(t.nav_hover_bg))
+                                    .children_with_response(|ui| {
+                                        ui.text("Tiếng Việt")
+                                            .text_size(LABEL_SM)
+                                            .font_medium()
+                                            .text_color(if vi_active {
+                                                t.on_primary_tint
+                                            } else {
+                                                t.on_surface
+                                            });
+                                    });
+                                if vi_resp.clicked() && !is_vi {
+                                    state.pending_lang_is_vi = Some(true);
+                                    ctx.worker.send(AppCommand::SaveAppSetting {
+                                        key: "lang".to_string(),
+                                        value: "vi".to_string(),
+                                    });
+                                }
+                            });
+                        });
+                });
 
                 // Card 2: Local-First POP3 Safety with Read-Only badge
                 ui.container(
@@ -3106,9 +3436,15 @@ fn render_general_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Setting
                 });
 
                 // Card 4: Local Data Store
-                let data_dir = std::env::var("SNAPMAIL_DATA_DIR")
-                    .ok()
+                let data_dir = ctx
+                    .data_dir_display
                     .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        std::env::var("SNAPMAIL_DATA_DIR")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    })
                     .unwrap_or_else(|| "./data".to_string());
                 render_general_info_card(
                     ui,
