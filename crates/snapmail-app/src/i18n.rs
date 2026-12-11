@@ -358,3 +358,79 @@ pub(crate) fn signatures_saved_msg(lang: Lang, name: &str) -> String {
         Lang::Vi => format!("Đã lưu chữ ký '{name}'."),
     }
 }
+
+pub(crate) fn signatures_layout_label(lang: Lang) -> &'static str {
+    tr(lang, "Layout", "Bố cục")
+}
+
+pub(crate) fn signatures_layout_single(lang: Lang) -> &'static str {
+    tr(lang, "1 Column", "1 cột")
+}
+
+pub(crate) fn signatures_layout_two(lang: Lang) -> &'static str {
+    tr(lang, "2 Columns", "2 cột")
+}
+
+pub(crate) fn signatures_image_label(lang: Lang) -> &'static str {
+    tr(lang, "Logo / Image", "Ảnh / Logo")
+}
+
+pub(crate) fn signatures_choose_image(lang: Lang) -> &'static str {
+    tr(lang, "Choose Image...", "Chọn ảnh...")
+}
+
+pub(crate) fn signatures_remove_image(lang: Lang) -> &'static str {
+    tr(lang, "Remove Image", "Gỡ ảnh")
+}
+
+pub(crate) fn signatures_image_pos_label(lang: Lang) -> &'static str {
+    tr(lang, "Position", "Vị trí")
+}
+
+pub(crate) fn signatures_pos_left(lang: Lang) -> &'static str {
+    tr(lang, "Left", "Trái")
+}
+
+pub(crate) fn signatures_pos_top(lang: Lang) -> &'static str {
+    tr(lang, "Top", "Trên")
+}
+
+pub(crate) fn signatures_pos_right(lang: Lang) -> &'static str {
+    tr(lang, "Right", "Phải")
+}
+
+pub(crate) fn signatures_image_width_label(lang: Lang) -> &'static str {
+    tr(lang, "Width", "Rộng")
+}
+
+pub(crate) fn signatures_show_divider(lang: Lang) -> &'static str {
+    tr(lang, "Show vertical divider", "Hiện đường kẻ dọc")
+}
+
+pub(crate) fn signatures_left_col_label(lang: Lang) -> &'static str {
+    tr(lang, "Left Column", "Cột trái")
+}
+
+pub(crate) fn signatures_left_col_placeholder(lang: Lang) -> &'static str {
+    tr(lang, "Optional tagline or role under logo", "Chức danh hoặc khẩu hiệu dưới logo")
+}
+
+pub(crate) fn signatures_right_col_label(lang: Lang) -> &'static str {
+    tr(lang, "Right Column", "Cột phải")
+}
+
+pub(crate) fn signatures_right_col_placeholder(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Full Name\nTitle · Department\nPhone · Email · Website",
+        "Họ và tên\nChức danh · Phòng ban\nĐiện thoại · Email · Website",
+    )
+}
+
+pub(crate) fn signatures_rich_badge(lang: Lang) -> &'static str {
+    tr(lang, "Rich signature", "Chữ ký định dạng")
+}
+
+pub(crate) fn signatures_detach_tooltip(lang: Lang) -> &'static str {
+    tr(lang, "Remove signature from this email", "Gỡ chữ ký khỏi thư này")
+}

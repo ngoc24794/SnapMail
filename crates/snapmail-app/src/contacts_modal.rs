@@ -421,7 +421,7 @@ pub fn render_contacts_modal(
                                                     .text_color(t.on_surface_muted);
                                             });
                                         } else {
-                                            ui.column().w_fill().gap(XS).children(|ui| {
+                                            ui.column().w_fill().pr(12.0).gap(XS).children(|ui| {
                                                 for contact in &filtered {
                                                     let selected = state.selected_id.as_deref()
                                                         == Some(contact.id.as_str());

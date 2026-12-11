@@ -3,6 +3,7 @@ mod contacts_modal;
 mod i18n;
 mod icons;
 mod settings_modal;
+mod sig_preview;
 mod theme;
 mod threading;
 mod ui;

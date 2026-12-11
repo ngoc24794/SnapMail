@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -8,6 +9,7 @@ use snapmail_core::{Contact, EmailSignature, OutgoingAttachment};
 
 use crate::i18n::{self, Lang};
 use crate::icons::SoftIcons;
+use crate::sig_preview::render_rich_signature_preview;
 use crate::theme::{
     Theme, LABEL_SM, LG, MD, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, SM,
     TITLE_MD, XS,
@@ -41,6 +43,11 @@ pub struct ComposeModalState {
     pub active_recipient_field: RecipientField,
     pub show_contact_picker: bool,
     pub contact_picker_query: String,
+    pub picker_selected_idx: usize,
+    pub picker_last_query: String,
+    pub autocomplete_selected_idx: usize,
+    pub autocomplete_last_token: String,
+    pub autocomplete_dismissed_token: Option<String>,
     pub selected_signature_id: Option<String>,
     pub applied_signature_text: Option<String>,
     pub show_signature_menu: bool,
@@ -67,6 +74,11 @@ impl ComposeModalState {
             active_recipient_field: RecipientField::To,
             show_contact_picker: false,
             contact_picker_query: String::new(),
+            picker_selected_idx: 0,
+            picker_last_query: String::new(),
+            autocomplete_selected_idx: 0,
+            autocomplete_last_token: String::new(),
+            autocomplete_dismissed_token: None,
             selected_signature_id: None,
             applied_signature_text: None,
             show_signature_menu: false,
@@ -111,8 +123,12 @@ impl ComposeModalState {
             self.selected_signature_id = None;
             return;
         };
-        let sig_body = new_sig.body.trim_end();
         self.selected_signature_id = Some(new_sig.id.clone());
+        if new_sig.is_rich() {
+            self.applied_signature_text = None;
+            return;
+        }
+        let sig_body = new_sig.body.trim_end();
         if sig_body.is_empty() {
             self.applied_signature_text = None;
             return;
@@ -320,15 +336,115 @@ fn append_recipient_entry(raw: &mut String, formatted: &str) {
     }
 }
 
-fn matching_contacts<'a>(contacts: &'a [Contact], query: &str, limit: usize) -> Vec<&'a Contact> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
+fn extract_bare_email_lower(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let candidate = if let Some((_, rest)) = trimmed.rsplit_once('<') {
+        if let Some((addr, _)) = rest.split_once('>') {
+            addr.trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    candidate.to_ascii_lowercase()
+}
+
+pub fn existing_recipient_emails(to: &str, cc: &str, bcc: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for raw in [to, cc, bcc] {
+        for part in raw.split(',') {
+            let email = extract_bare_email_lower(part);
+            if !email.is_empty() {
+                set.insert(email);
+            }
+        }
     }
+    set
+}
+
+pub fn deduplicate_recipients(
+    to: Vec<String>,
+    cc: Vec<String>,
+    bcc: Vec<String>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut seen = HashSet::new();
+    let filter_vec = |items: Vec<String>, seen: &mut HashSet<String>| -> Vec<String> {
+        let mut out = Vec::new();
+        for item in items {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = extract_bare_email_lower(trimmed);
+            if !key.is_empty() && seen.insert(key) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    };
+    let to_out = filter_vec(to, &mut seen);
+    let cc_out = filter_vec(cc, &mut seen);
+    let bcc_out = filter_vec(bcc, &mut seen);
+    (to_out, cc_out, bcc_out)
+}
+
+fn strip_last_recipient_token(raw: &str) -> String {
+    match raw.rfind(',') {
+        Some(idx) => {
+            let prefix = raw[..=idx].trim_end();
+            format!("{prefix} ")
+        }
+        None => String::new(),
+    }
+}
+
+pub fn insert_contact_into_recipient_field(
+    state: &mut ComposeModalState,
+    contact: &Contact,
+    replace_token: bool,
+) -> bool {
+    let existing = existing_recipient_emails(&state.to_addrs, &state.cc_addrs, &state.bcc_addrs);
+    let email_lower = contact.email.trim().to_ascii_lowercase();
+    if email_lower.is_empty() || existing.contains(&email_lower) {
+        if replace_token {
+            let field = state.active_field_mut();
+            *field = strip_last_recipient_token(field);
+        }
+        return false;
+    }
+    let formatted = format_contact_recipient(contact);
+    let field = state.active_field_mut();
+    if replace_token {
+        *field = replace_last_recipient_token(field, &formatted);
+    } else {
+        append_recipient_entry(field, &formatted);
+    }
+    true
+}
+
+fn step_selection_index(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let cur = current.min(len - 1) as isize;
+    (cur + delta).rem_euclid(len as isize) as usize
+}
+
+fn matching_contacts<'a>(
+    contacts: &'a [Contact],
+    query: &str,
+    excluded_emails: &HashSet<String>,
+    limit: usize,
+) -> Vec<&'a Contact> {
+    let q = query.trim().to_lowercase();
+    let include_all = q.is_empty();
     let mut matches: Vec<&Contact> = contacts
         .iter()
+        .filter(|c| !excluded_emails.contains(&c.email.trim().to_ascii_lowercase()))
         .filter(|c| {
-            c.name.to_lowercase().contains(&q)
+            include_all
+                || c.name.to_lowercase().contains(&q)
                 || c.email.to_lowercase().contains(&q)
                 || c.company.to_lowercase().contains(&q)
         })
@@ -387,15 +503,94 @@ pub fn render_compose_modal(
 ) -> ComposeModalAction {
     let mut action = ComposeModalAction::None;
 
+    let existing_emails =
+        existing_recipient_emails(&state.to_addrs, &state.cc_addrs, &state.bcc_addrs);
+    let active_token = extract_active_token(state.active_field_str()).to_string();
+    if state.autocomplete_last_token != active_token {
+        state.autocomplete_last_token = active_token.clone();
+        state.autocomplete_selected_idx = 0;
+        state.autocomplete_dismissed_token = None;
+    }
+    let autocomplete_matches = if !state.show_contact_picker
+        && !active_token.is_empty()
+        && state.autocomplete_dismissed_token.as_deref() != Some(active_token.as_str())
+    {
+        matching_contacts(contacts, &active_token, &existing_emails, 5)
+    } else {
+        Vec::new()
+    };
+    if !autocomplete_matches.is_empty() {
+        state.autocomplete_selected_idx =
+            state.autocomplete_selected_idx.min(autocomplete_matches.len() - 1);
+    } else {
+        state.autocomplete_selected_idx = 0;
+    }
+
+    if state.picker_last_query != state.contact_picker_query {
+        state.picker_last_query = state.contact_picker_query.clone();
+        state.picker_selected_idx = 0;
+    }
+    let picker_matches = if state.show_contact_picker {
+        matching_contacts(contacts, &state.contact_picker_query, &existing_emails, 50)
+    } else {
+        Vec::new()
+    };
+    if !picker_matches.is_empty() {
+        state.picker_selected_idx = state.picker_selected_idx.min(picker_matches.len() - 1);
+    } else {
+        state.picker_selected_idx = 0;
+    }
+
     if ui.shortcut_pressed(Shortcut::new(Key::Enter).ctrl())
         || ui.shortcut_pressed(Shortcut::command(Key::Enter))
     {
         if !is_sending {
             return ComposeModalAction::Send;
         }
-    } else if ui.take_key(Key::Escape) {
-        if state.show_contact_picker || state.show_signature_menu {
+    } else if state.show_contact_picker {
+        if ui.take_key(Key::Down) {
+            state.picker_selected_idx =
+                step_selection_index(state.picker_selected_idx, picker_matches.len(), 1);
+        } else if ui.take_key(Key::Up) {
+            state.picker_selected_idx =
+                step_selection_index(state.picker_selected_idx, picker_matches.len(), -1);
+        } else if ui.take_key(Key::Enter) || ui.take_key(Key::Tab) {
+            if let Some(contact) = picker_matches.get(state.picker_selected_idx).copied() {
+                insert_contact_into_recipient_field(state, contact, false);
+                state.contact_picker_query.clear();
+                state.picker_selected_idx = 0;
+            }
+        } else if ui.take_key(Key::Escape) {
             state.show_contact_picker = false;
+            return ComposeModalAction::None;
+        }
+    } else if !autocomplete_matches.is_empty() {
+        if ui.take_key(Key::Down) {
+            state.autocomplete_selected_idx = step_selection_index(
+                state.autocomplete_selected_idx,
+                autocomplete_matches.len(),
+                1,
+            );
+        } else if ui.take_key(Key::Up) {
+            state.autocomplete_selected_idx = step_selection_index(
+                state.autocomplete_selected_idx,
+                autocomplete_matches.len(),
+                -1,
+            );
+        } else if ui.take_key(Key::Enter) || ui.take_key(Key::Tab) {
+            if let Some(contact) = autocomplete_matches
+                .get(state.autocomplete_selected_idx)
+                .copied()
+            {
+                insert_contact_into_recipient_field(state, contact, true);
+                state.autocomplete_selected_idx = 0;
+            }
+        } else if ui.take_key(Key::Escape) {
+            state.autocomplete_dismissed_token = Some(active_token.clone());
+            return ComposeModalAction::None;
+        }
+    } else if ui.take_key(Key::Escape) {
+        if state.show_signature_menu {
             state.show_signature_menu = false;
             return ComposeModalAction::None;
         }
@@ -415,13 +610,6 @@ pub fn render_compose_modal(
     let show_cc_row = state.show_cc || !state.cc_addrs.trim().is_empty();
     let show_bcc_row = state.show_bcc || !state.bcc_addrs.trim().is_empty();
     let has_error = matches!(state.status, Some((true, _)));
-
-    let active_token = extract_active_token(state.active_field_str()).to_string();
-    let autocomplete_matches = if !state.show_contact_picker && !active_token.is_empty() {
-        matching_contacts(contacts, &active_token, 5)
-    } else {
-        Vec::new()
-    };
 
     let mut remove_att_idx: Option<usize> = None;
 
@@ -776,20 +964,33 @@ pub fn render_compose_modal(
                                 .gap(2.0),
                         )
                         .children(|ui| {
-                            for contact in autocomplete_matches {
-                                let formatted = format_contact_recipient(contact);
+                            let mut clicked_contact: Option<&Contact> = None;
+                            for (idx, contact) in autocomplete_matches.iter().enumerate() {
+                                let is_sel = idx == state.autocomplete_selected_idx;
                                 let ((), row_resp) = ui
                                     .container(
                                         Style::row()
                                             .w_fill()
                                             .h(32.0)
+                                            .when(is_sel, |s| {
+                                                s.bg(t.card_selected_bg).border(
+                                                    1.0,
+                                                    t.card_selected_border,
+                                                )
+                                            })
                                             .rounded(RADIUS_MD)
                                             .px(SM)
                                             .items_center()
                                             .justify_between()
                                             .gap(SM),
                                     )
-                                    .hover(|s| s.bg(t.nav_hover_bg))
+                                    .hover(|s| {
+                                        if is_sel {
+                                            s.bg(t.card_selected_bg)
+                                        } else {
+                                            s.bg(t.nav_hover_bg)
+                                        }
+                                    })
                                     .children_with_response(|ui| {
                                         ui.row().items_center().gap(SM).children(|ui| {
                                             if contact.is_favorite {
@@ -812,23 +1013,43 @@ pub fn render_compose_modal(
                                                 .text_color(t.on_surface_muted);
                                         });
 
-                                        if !contact.company.trim().is_empty() {
-                                            ui.text(&contact.company)
-                                                .text_size(11.0)
-                                                .text_color(t.on_surface_muted);
-                                        }
+                                        ui.row().items_center().gap(SM).children(|ui| {
+                                            if !contact.company.trim().is_empty() {
+                                                ui.text(&contact.company)
+                                                    .text_size(11.0)
+                                                    .text_color(t.on_surface_muted);
+                                            }
+                                            if is_sel {
+                                                ui.container(
+                                                    Style::row()
+                                                        .bg(t.primary_tint)
+                                                        .rounded(RADIUS_SM)
+                                                        .px(5.0)
+                                                        .py(1.0),
+                                                )
+                                                .children(|ui| {
+                                                    ui.text("↵")
+                                                        .text_size(10.0)
+                                                        .font_semibold()
+                                                        .text_color(t.on_primary_tint);
+                                                });
+                                            }
+                                        });
                                     });
                                 if row_resp.clicked() {
-                                    let field = state.active_field_mut();
-                                    *field = replace_last_recipient_token(field, &formatted);
+                                    clicked_contact = Some(*contact);
                                 }
+                            }
+                            if let Some(c) = clicked_contact {
+                                insert_contact_into_recipient_field(state, c, true);
+                                state.autocomplete_selected_idx = 0;
                             }
                         });
                     }
 
                     // Quick Contact Picker Panel
                     if state.show_contact_picker {
-                        render_quick_contact_picker(ui, t, lang, contacts, state);
+                        render_quick_contact_picker(ui, t, lang, &picker_matches, state);
                     }
 
                     // 3. Tactile Glass Attachment Chips
@@ -900,10 +1121,25 @@ pub fn render_compose_modal(
                     }
 
                     // 4. Spacious Scrollable Body Editor
+                    let active_rich_sig = state
+                        .selected_signature_id
+                        .as_deref()
+                        .and_then(|id| signatures.iter().find(|s| s.id == id && s.is_rich()));
+                    let mut extra_h = 0.0_f32;
+                    if active_rich_sig.is_some() {
+                        extra_h += 126.0;
+                    }
+                    if !autocomplete_matches.is_empty() {
+                        extra_h += (autocomplete_matches.len() as f32 * 34.0 + 16.0).min(120.0);
+                    }
+                    if state.show_contact_picker {
+                        extra_h += 176.0;
+                    }
+                    let effective_body_h = (body_h - extra_h).max(76.0);
                     ui.container(
                         Style::column()
                             .w_fill()
-                            .h(body_h)
+                            .h(effective_body_h)
                             .bg(t.modal_card_bg)
                             .border(1.0, t.glass_border_subtle)
                             .rounded(RADIUS_LG)
@@ -924,6 +1160,52 @@ pub fn render_compose_modal(
                                     .placeholder(i18n::compose_body_placeholder(lang));
                             });
                     });
+
+                    // Live Rich Signature Preview Card (when 2-col or image signature is selected)
+                    if let Some(rich_sig) = active_rich_sig {
+                        let mut detach_sig = false;
+                        ui.container(
+                            Style::column()
+                                .w_fill()
+                                .bg(t.modal_card_bg)
+                                .border(1.0, t.glass_border_subtle)
+                                .rounded(RADIUS_LG)
+                                .p(12.0)
+                                .gap(XS),
+                        )
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .justify_between()
+                                .children(|ui| {
+                                    ui.text(format!(
+                                        "{} · {}",
+                                        i18n::signatures_rich_badge(lang),
+                                        rich_sig.name
+                                    ))
+                                    .text_size(11.0)
+                                    .font_semibold()
+                                    .text_color(t.on_surface_muted);
+
+                                    if ui
+                                        .button("")
+                                        .icon(IconName::Close)
+                                        .icon_only()
+                                        .tooltip(i18n::signatures_detach_tooltip(lang))
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        detach_sig = true;
+                                    }
+                                });
+                            render_rich_signature_preview(ui, t, rich_sig);
+                        });
+                        if detach_sig {
+                            state.apply_signature(None);
+                        }
+                    }
 
                     // Inline Signature Menu (when open)
                     if state.show_signature_menu {
@@ -1155,25 +1437,9 @@ fn render_quick_contact_picker(
     ui: &mut Ui<'_>,
     t: Theme,
     lang: Lang,
-    contacts: &[Contact],
+    list: &[&Contact],
     state: &mut ComposeModalState,
 ) {
-    let q = state.contact_picker_query.trim().to_lowercase();
-    let mut list: Vec<&Contact> = contacts
-        .iter()
-        .filter(|c| {
-            q.is_empty()
-                || c.name.to_lowercase().contains(&q)
-                || c.email.to_lowercase().contains(&q)
-                || c.company.to_lowercase().contains(&q)
-        })
-        .collect();
-    list.sort_by(|a, b| {
-        b.is_favorite
-            .cmp(&a.is_favorite)
-            .then_with(|| b.use_count.cmp(&a.use_count))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
 
     ui.container(
         Style::column()
@@ -1238,21 +1504,34 @@ fn render_quick_contact_picker(
                         .text_size(LABEL_SM)
                         .text_color(t.on_surface_muted);
                 } else {
-                    ui.column().w_fill().gap(2.0).children(|ui| {
-                        for contact in list {
-                            let formatted = format_contact_recipient(contact);
+                    ui.column().w_fill().pr(12.0).gap(2.0).children(|ui| {
+                        let mut clicked_contact: Option<&Contact> = None;
+                        for (idx, contact) in list.iter().enumerate() {
+                            let is_sel = idx == state.picker_selected_idx;
                             let ((), row_resp) = ui
                                 .container(
                                     Style::row()
                                         .w_fill()
                                         .h(30.0)
+                                        .when(is_sel, |s| {
+                                            s.bg(t.card_selected_bg).border(
+                                                1.0,
+                                                t.card_selected_border,
+                                            )
+                                        })
                                         .rounded(RADIUS_MD)
                                         .px(SM)
                                         .items_center()
                                         .justify_between()
                                         .gap(SM),
                                 )
-                                .hover(|s| s.bg(t.nav_hover_bg))
+                                .hover(|s| {
+                                    if is_sel {
+                                        s.bg(t.card_selected_bg)
+                                    } else {
+                                        s.bg(t.nav_hover_bg)
+                                    }
+                                })
                                 .children_with_response(|ui| {
                                     ui.row().items_center().gap(SM).children(|ui| {
                                         if contact.is_favorite {
@@ -1274,15 +1553,37 @@ fn render_quick_contact_picker(
                                             .mono()
                                             .text_color(t.on_surface_muted);
                                     });
-                                    if !contact.company.trim().is_empty() {
-                                        ui.text(&contact.company)
-                                            .text_size(11.0)
-                                            .text_color(t.on_surface_muted);
-                                    }
+                                    ui.row().items_center().gap(SM).children(|ui| {
+                                        if !contact.company.trim().is_empty() {
+                                            ui.text(&contact.company)
+                                                .text_size(11.0)
+                                                .text_color(t.on_surface_muted);
+                                        }
+                                        if is_sel {
+                                            ui.container(
+                                                Style::row()
+                                                    .bg(t.primary_tint)
+                                                    .rounded(RADIUS_SM)
+                                                    .px(5.0)
+                                                    .py(1.0),
+                                            )
+                                            .children(|ui| {
+                                                ui.text("↵")
+                                                    .text_size(10.0)
+                                                    .font_semibold()
+                                                    .text_color(t.on_primary_tint);
+                                            });
+                                        }
+                                    });
                                 });
                             if row_resp.clicked() {
-                                append_recipient_entry(state.active_field_mut(), &formatted);
+                                clicked_contact = Some(*contact);
                             }
+                        }
+                        if let Some(c) = clicked_contact {
+                            insert_contact_into_recipient_field(state, c, false);
+                            state.contact_picker_query.clear();
+                            state.picker_selected_idx = 0;
                         }
                     });
                 }
@@ -1313,7 +1614,7 @@ fn render_signature_selector_panel(
             .w_fill()
             .h_fill()
             .children(|ui| {
-                ui.column().w_fill().gap(2.0).children(|ui| {
+                ui.column().w_fill().pr(12.0).gap(2.0).children(|ui| {
                     let none_selected = state.selected_signature_id.is_none();
                     let ((), none_resp) = ui
                         .container(
@@ -1453,5 +1754,76 @@ mod tests {
             replace_last_recipient_token("Bob <bob@x.com>, ali", "Alice <alice@example.com>"),
             "Bob <bob@x.com>, Alice <alice@example.com>, "
         );
+    }
+
+    #[test]
+    fn recipient_deduplication_across_to_cc_bcc_and_keyboard_stepping() {
+        let alice = Contact {
+            id: "c1".into(),
+            name: "Alice".into(),
+            email: "Alice@Example.com".into(),
+            ..Default::default()
+        };
+        let bob = Contact {
+            id: "c2".into(),
+            name: "Bob".into(),
+            email: "bob@example.com".into(),
+            ..Default::default()
+        };
+        let contacts = vec![alice.clone(), bob.clone()];
+
+        let mut state = ComposeModalState::new("acc1".into());
+        state.to_addrs = "alice@example.com, ".into();
+        state.cc_addrs = "Bob <BOB@EXAMPLE.COM>".into();
+        state.active_recipient_field = RecipientField::Bcc;
+
+        let existing =
+            existing_recipient_emails(&state.to_addrs, &state.cc_addrs, &state.bcc_addrs);
+        assert!(existing.contains("alice@example.com"));
+        assert!(existing.contains("bob@example.com"));
+
+        assert!(matching_contacts(&contacts, "a", &existing, 5).is_empty());
+        assert!(!insert_contact_into_recipient_field(&mut state, &alice, false));
+        assert!(state.bcc_addrs.is_empty());
+
+        let (to, cc, bcc) = deduplicate_recipients(
+            vec!["Alice <alice@example.com>".into(), "ALICE@example.com".into()],
+            vec!["alice@example.com".into(), "bob@example.com".into()],
+            vec!["BOB@EXAMPLE.COM".into(), "carol@example.com".into()],
+        );
+        assert_eq!(to, vec!["Alice <alice@example.com>"]);
+        assert_eq!(cc, vec!["bob@example.com"]);
+        assert_eq!(bcc, vec!["carol@example.com"]);
+
+        assert_eq!(step_selection_index(0, 3, 1), 1);
+        assert_eq!(step_selection_index(2, 3, 1), 0);
+        assert_eq!(step_selection_index(0, 3, -1), 2);
+    }
+
+    #[test]
+    fn switching_from_plain_to_rich_signature_strips_plain_block() {
+        let plain = EmailSignature {
+            id: "s1".into(),
+            name: "Plain".into(),
+            body: "Regards,\nAlice".into(),
+            ..Default::default()
+        };
+        let rich = EmailSignature {
+            id: "s2".into(),
+            name: "Rich".into(),
+            layout: snapmail_core::SignatureLayout::TwoColumn,
+            left_column: "Alice".into(),
+            right_column: "SnapMail".into(),
+            ..Default::default()
+        };
+        let mut state = ComposeModalState::new("acc1".into());
+        state.body = "Hello".into();
+        state.apply_signature(Some(&plain));
+        assert_eq!(state.body, "Hello\n\n-- \nRegards,\nAlice");
+
+        state.apply_signature(Some(&rich));
+        assert_eq!(state.body, "Hello");
+        assert_eq!(state.selected_signature_id.as_deref(), Some("s2"));
+        assert!(state.applied_signature_text.is_none());
     }
 }

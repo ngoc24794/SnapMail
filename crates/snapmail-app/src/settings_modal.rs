@@ -3,12 +3,13 @@ use std::sync::OnceLock;
 use cpui::{Color, IconName, Key, Scrollbar, Style, Ui};
 use snapmail_core::{
     new_id, AccountSettings, AppCommand, ConnectionTestResult, EmailSignature, Folder, Label,
-    MailRule, RuleActions, RuleConditions, RuleMatchMode, TlsMode, FOLDER_ARCHIVE, FOLDER_INBOX,
-    FOLDER_TRASH,
+    MailRule, RuleActions, RuleConditions, RuleMatchMode, SignatureImagePosition, SignatureLayout,
+    TlsMode, FOLDER_ARCHIVE, FOLDER_INBOX, FOLDER_TRASH,
 };
 
 use crate::i18n::{self, Lang};
 use crate::icons::SoftIcons;
+use crate::sig_preview::render_rich_signature_preview;
 use crate::theme::{
     Theme, BODY_SM, HEADLINE_LG, LABEL_MD, LABEL_PALETTE, LABEL_SM, LG, MD, MONO_SM, RADIUS_DEFAULT,
     RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, SM, TITLE_MD, TITLE_SM, XL, XS,
@@ -38,6 +39,7 @@ pub enum SettingsModalAction {
     None,
     SaveSignature(EmailSignature),
     DeleteSignature(String),
+    PickSignatureImage,
     ReorderRules(Vec<String>),
 }
 
@@ -104,6 +106,13 @@ pub struct SettingsModalState {
     editing_sig_id: Option<String>,
     sig_name: String,
     sig_body: String,
+    sig_layout: SignatureLayout,
+    sig_left_column: String,
+    sig_right_column: String,
+    sig_image_path: Option<String>,
+    sig_image_width: u32,
+    sig_image_position: SignatureImagePosition,
+    sig_show_divider: bool,
     sig_is_default: bool,
     sig_include_on_new: bool,
     sig_include_on_reply: bool,
@@ -175,6 +184,13 @@ impl SettingsModalState {
             editing_sig_id: None,
             sig_name: String::new(),
             sig_body: String::new(),
+            sig_layout: SignatureLayout::SingleColumn,
+            sig_left_column: String::new(),
+            sig_right_column: String::new(),
+            sig_image_path: None,
+            sig_image_width: 110,
+            sig_image_position: SignatureImagePosition::Left,
+            sig_show_divider: true,
             sig_is_default: false,
             sig_include_on_new: true,
             sig_include_on_reply: false,
@@ -316,10 +332,22 @@ impl SettingsModalState {
         )));
     }
 
+    pub fn set_signature_image_path(&mut self, path: String) {
+        let trimmed = path.trim().to_string();
+        self.sig_image_path = (!trimmed.is_empty()).then_some(trimmed);
+    }
+
     fn load_signature_into_editor(&mut self, sig: &EmailSignature) {
         self.editing_sig_id = Some(sig.id.clone());
         self.sig_name = sig.name.clone();
         self.sig_body = sig.body.clone();
+        self.sig_layout = sig.layout;
+        self.sig_left_column = sig.left_column.clone();
+        self.sig_right_column = sig.right_column.clone();
+        self.sig_image_path = sig.image_path.clone();
+        self.sig_image_width = sig.clamped_image_width();
+        self.sig_image_position = sig.image_position;
+        self.sig_show_divider = sig.show_divider;
         self.sig_is_default = sig.is_default;
         self.sig_include_on_new = sig.include_on_new;
         self.sig_include_on_reply = sig.include_on_reply;
@@ -330,6 +358,13 @@ impl SettingsModalState {
         self.editing_sig_id = None;
         self.sig_name.clear();
         self.sig_body.clear();
+        self.sig_layout = SignatureLayout::SingleColumn;
+        self.sig_left_column.clear();
+        self.sig_right_column.clear();
+        self.sig_image_path = None;
+        self.sig_image_width = 110;
+        self.sig_image_position = SignatureImagePosition::Left;
+        self.sig_show_divider = true;
         self.sig_is_default = false;
         self.sig_include_on_new = true;
         self.sig_include_on_reply = false;
@@ -805,6 +840,39 @@ fn render_close_button(ui: &mut Ui, state: &mut SettingsModalState, t: &Theme, i
     if inner_clicked || outer_resp.clicked() {
         state.close();
     }
+}
+
+fn render_toggle_pill(ui: &mut Ui<'_>, t: &Theme, label: &str, active: bool) -> bool {
+    let bg = if active { t.primary_tint } else { t.glass_pill };
+    let border = if active {
+        t.card_selected_border
+    } else {
+        t.glass_border_subtle
+    };
+    let fg = if active {
+        t.on_primary_tint
+    } else {
+        t.on_surface
+    };
+    let ((), resp) = ui
+        .container(
+            Style::row()
+                .h(26.0)
+                .px(10.0)
+                .rounded(RADIUS_FULL)
+                .bg(bg)
+                .border(1.0, border)
+                .center(),
+        )
+        .hover(|s| s.bg(if active { t.primary_tint } else { t.nav_hover_bg }))
+        .children_with_response(|ui| {
+            let mut txt = ui.text(label).text_size(11.0).text_color(fg);
+            if active {
+                txt = txt.font_semibold();
+            }
+            let _ = txt;
+        });
+    resp.clicked()
 }
 
 fn render_glass_pill_button(
@@ -3309,7 +3377,7 @@ fn render_signatures_tab(
                                     .text_color(t.on_surface_muted);
                             });
                         } else {
-                            ui.column().w_fill().p(SM).gap(XS).children(|ui| {
+                            ui.column().w_fill().p(SM).pr(12.0).gap(XS).children(|ui| {
                                 for sig in ctx.signatures {
                                     let selected = state.editing_sig_id.as_deref()
                                         == Some(sig.id.as_str());
@@ -3423,72 +3491,247 @@ fn render_signatures_tab(
             .h_fill()
             .scrollbar(Scrollbar::Hover)
             .children(|ui| {
-                ui.column().w_fill().p(LG).gap(MD).children(|ui| {
+                ui.column().w_fill().p(MD).pr(16.0).gap(SM).children(|ui| {
                     ui.container(
                         Style::column()
                             .w_fill()
                             .bg(t.modal_card_bg)
                             .border(1.0, t.glass_border_subtle)
                             .rounded(RADIUS_LG)
-                            .p(14.0)
-                            .gap(MD),
+                            .p(12.0)
+                            .gap(SM),
                     )
                     .children(|ui| {
-                        ui.column().w_fill().gap(XS).children(|ui| {
+                        ui.row().w_fill().items_center().gap(MD).children(|ui| {
                             ui.text(i18n::signatures_name_label(lang))
                                 .text_size(LABEL_SM)
                                 .text_color(t.on_surface_muted);
-                            ui.key("sig_name", |ui| {
-                                render_control_input(
-                                    ui,
-                                    t,
-                                    &mut state.sig_name,
-                                    i18n::signatures_name_placeholder(lang),
-                                    false,
-                                    false,
-                                );
-                            });
-                        });
-
-                        ui.checkbox(
-                            &mut state.sig_is_default,
-                            i18n::signatures_set_default(lang),
-                        );
-                        ui.checkbox(
-                            &mut state.sig_include_on_new,
-                            i18n::signatures_include_new(lang),
-                        );
-                        ui.checkbox(
-                            &mut state.sig_include_on_reply,
-                            i18n::signatures_include_reply(lang),
-                        );
-
-                        ui.column().w_fill().gap(XS).children(|ui| {
-                            ui.text(i18n::signatures_body_label(lang))
-                                .text_size(LABEL_SM)
-                                .text_color(t.on_surface_muted);
-                            ui.container(
-                                Style::column()
-                                    .w_fill()
-                                    .bg(t.glass_pill)
-                                    .border(1.0, t.glass_border_subtle)
-                                    .rounded(RADIUS_MD)
-                                    .p(SM),
-                            )
-                            .children(|ui| {
-                                ui.key("sig_body", |ui| {
-                                    ui.textarea(&mut state.sig_body)
-                                        .unframed()
-                                        .multiline(5)
-                                        .max_rows(10)
-                                        .w_fill()
-                                        .placeholder(i18n::signatures_body_placeholder(lang));
+                            ui.container(Style::row().w_fill()).children(|ui| {
+                                ui.key("sig_name", |ui| {
+                                    render_control_input(
+                                        ui,
+                                        t,
+                                        &mut state.sig_name,
+                                        i18n::signatures_name_placeholder(lang),
+                                        false,
+                                        false,
+                                    );
                                 });
                             });
                         });
+
+                        ui.row().w_fill().gap(MD).flex_wrap().children(|ui| {
+                            ui.checkbox(
+                                &mut state.sig_is_default,
+                                i18n::signatures_set_default(lang),
+                            );
+                            ui.checkbox(
+                                &mut state.sig_include_on_new,
+                                i18n::signatures_include_new(lang),
+                            );
+                            ui.checkbox(
+                                &mut state.sig_include_on_reply,
+                                i18n::signatures_include_reply(lang),
+                            );
+                        });
+
+                        // Layout toggle pills
+                        ui.row().w_fill().items_center().justify_between().gap(SM).children(|ui| {
+                            ui.text(i18n::signatures_layout_label(lang))
+                                .text_size(LABEL_SM)
+                                .text_color(t.on_surface_muted);
+                            ui.row().items_center().gap(XS).children(|ui| {
+                                for (layout, label) in [
+                                    (SignatureLayout::SingleColumn, i18n::signatures_layout_single(lang)),
+                                    (SignatureLayout::TwoColumn, i18n::signatures_layout_two(lang)),
+                                ] {
+                                    if render_toggle_pill(ui, t, label, state.sig_layout == layout) {
+                                        state.sig_layout = layout;
+                                    }
+                                }
+                            });
+                        });
+
+                        // Image controls
+                        ui.column().w_fill().gap(XS).children(|ui| {
+                            ui.row().w_fill().items_center().justify_between().gap(SM).children(|ui| {
+                                ui.text(i18n::signatures_image_label(lang))
+                                    .text_size(LABEL_SM)
+                                    .text_color(t.on_surface_muted);
+                                ui.row().items_center().gap(XS).children(|ui| {
+                                    if render_glass_pill_button(
+                                        ui,
+                                        t,
+                                        i18n::signatures_choose_image(lang),
+                                        Some(IconName::Image),
+                                        false,
+                                    ) {
+                                        action = SettingsModalAction::PickSignatureImage;
+                                    }
+                                    if state.sig_image_path.is_some()
+                                        && render_glass_pill_button(
+                                            ui,
+                                            t,
+                                            i18n::signatures_remove_image(lang),
+                                            Some(IconName::Close),
+                                            false,
+                                        )
+                                    {
+                                        state.sig_image_path = None;
+                                    }
+                                });
+                            });
+
+                            if let Some(ref img_path) = state.sig_image_path {
+                                let file_name = std::path::Path::new(img_path)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(img_path.as_str());
+                                ui.text(file_name)
+                                    .text_size(11.0)
+                                    .mono()
+                                    .text_color(t.on_surface_muted)
+                                    .truncate();
+                                ui.row().w_fill().items_center().justify_between().gap(SM).flex_wrap().children(|ui| {
+                                    ui.row().items_center().gap(XS).children(|ui| {
+                                        ui.text(i18n::signatures_image_pos_label(lang))
+                                            .text_size(11.0)
+                                            .text_color(t.on_surface_muted);
+                                        for (pos, label) in [
+                                            (SignatureImagePosition::Left, i18n::signatures_pos_left(lang)),
+                                            (SignatureImagePosition::Top, i18n::signatures_pos_top(lang)),
+                                            (SignatureImagePosition::Right, i18n::signatures_pos_right(lang)),
+                                        ] {
+                                            if render_toggle_pill(
+                                                ui,
+                                                t,
+                                                label,
+                                                state.sig_image_position == pos,
+                                            ) {
+                                                state.sig_image_position = pos;
+                                            }
+                                        }
+                                    });
+
+                                    ui.row().items_center().gap(XS).children(|ui| {
+                                        ui.text(i18n::signatures_image_width_label(lang))
+                                            .text_size(11.0)
+                                            .text_color(t.on_surface_muted);
+                                        for w in [80u32, 110, 140, 180] {
+                                            let w_label = format!("{w}px");
+                                            if render_toggle_pill(
+                                                ui,
+                                                t,
+                                                &w_label,
+                                                state.sig_image_width == w,
+                                            ) {
+                                                state.sig_image_width = w;
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                        });
+
+                        if state.sig_layout == SignatureLayout::SingleColumn {
+                            ui.column().w_fill().gap(XS).children(|ui| {
+                                ui.text(i18n::signatures_body_label(lang))
+                                    .text_size(LABEL_SM)
+                                    .text_color(t.on_surface_muted);
+                                ui.container(
+                                    Style::column()
+                                        .w_fill()
+                                        .bg(t.glass_pill)
+                                        .border(1.0, t.glass_border_subtle)
+                                        .rounded(RADIUS_MD)
+                                        .p(SM),
+                                )
+                                .children(|ui| {
+                                    ui.key("sig_body", |ui| {
+                                        ui.textarea(&mut state.sig_body)
+                                            .unframed()
+                                            .multiline(3)
+                                            .max_rows(6)
+                                            .w_fill()
+                                            .placeholder(i18n::signatures_body_placeholder(lang));
+                                    });
+                                });
+                            });
+                        } else {
+                            ui.checkbox(
+                                &mut state.sig_show_divider,
+                                i18n::signatures_show_divider(lang),
+                            );
+                            ui.row().w_fill().gap(MD).items_start().children(|ui| {
+                                ui.column().w_fill().gap(XS).children(|ui| {
+                                    ui.text(i18n::signatures_left_col_label(lang))
+                                        .text_size(LABEL_SM)
+                                        .text_color(t.on_surface_muted);
+                                    ui.container(
+                                        Style::column()
+                                            .w_fill()
+                                            .bg(t.glass_pill)
+                                            .border(1.0, t.glass_border_subtle)
+                                            .rounded(RADIUS_MD)
+                                            .p(SM),
+                                    )
+                                    .children(|ui| {
+                                        ui.key("sig_left_col", |ui| {
+                                            ui.textarea(&mut state.sig_left_column)
+                                                .unframed()
+                                                .multiline(3)
+                                                .max_rows(6)
+                                                .w_fill()
+                                                .placeholder(i18n::signatures_left_col_placeholder(lang));
+                                        });
+                                    });
+                                });
+
+                                ui.column().w_fill().gap(XS).children(|ui| {
+                                    ui.text(i18n::signatures_right_col_label(lang))
+                                        .text_size(LABEL_SM)
+                                        .text_color(t.on_surface_muted);
+                                    ui.container(
+                                        Style::column()
+                                            .w_fill()
+                                            .bg(t.glass_pill)
+                                            .border(1.0, t.glass_border_subtle)
+                                            .rounded(RADIUS_MD)
+                                            .p(SM),
+                                    )
+                                    .children(|ui| {
+                                        ui.key("sig_right_col", |ui| {
+                                            ui.textarea(&mut state.sig_right_column)
+                                                .unframed()
+                                                .multiline(3)
+                                                .max_rows(6)
+                                                .w_fill()
+                                                .placeholder(i18n::signatures_right_col_placeholder(lang));
+                                        });
+                                    });
+                                });
+                            });
+                        }
                     });
 
-                    // Live Preview card
+                    // Real Native Live Preview card
+                    let draft_sig = EmailSignature {
+                        id: state.editing_sig_id.clone().unwrap_or_default(),
+                        account_id: state.account_id.clone(),
+                        name: state.sig_name.clone(),
+                        body: state.sig_body.clone(),
+                        layout: state.sig_layout,
+                        left_column: state.sig_left_column.clone(),
+                        right_column: state.sig_right_column.clone(),
+                        image_path: state.sig_image_path.clone(),
+                        image_width: state.sig_image_width,
+                        image_position: state.sig_image_position,
+                        show_divider: state.sig_show_divider,
+                        is_default: state.sig_is_default,
+                        include_on_new: state.sig_include_on_new,
+                        include_on_reply: state.sig_include_on_reply,
+                        updated_at: 0,
+                    };
                     ui.container(
                         Style::column()
                             .w_fill()
@@ -3496,22 +3739,14 @@ fn render_signatures_tab(
                             .border(1.0, t.glass_border_subtle)
                             .rounded(RADIUS_LG)
                             .p(14.0)
-                            .gap(XS),
+                            .gap(SM),
                     )
                     .children(|ui| {
                         ui.text(i18n::signatures_preview_label(lang))
                             .text_size(LABEL_SM)
                             .font_semibold()
                             .text_color(t.on_surface_muted);
-                        let preview_text = if state.sig_body.trim().is_empty() {
-                            "-- ".to_string()
-                        } else {
-                            format!("-- \n{}", state.sig_body.trim_end())
-                        };
-                        ui.text(preview_text)
-                            .text_size(BODY_SM)
-                            .mono()
-                            .text_color(t.on_surface);
+                        render_rich_signature_preview(ui, *t, &draft_sig);
                     });
 
                     // Bottom action buttons
@@ -3557,11 +3792,17 @@ fn render_signatures_tab(
                                         account_id: state.account_id.clone(),
                                         name,
                                         body: state.sig_body.clone(),
+                                        layout: state.sig_layout,
+                                        left_column: state.sig_left_column.clone(),
+                                        right_column: state.sig_right_column.clone(),
+                                        image_path: state.sig_image_path.clone(),
+                                        image_width: state.sig_image_width,
+                                        image_position: state.sig_image_position,
+                                        show_divider: state.sig_show_divider,
                                         is_default: state.sig_is_default,
                                         include_on_new: state.sig_include_on_new,
                                         include_on_reply: state.sig_include_on_reply,
                                         updated_at: 0,
-                                        ..Default::default()
                                     };
                                     state.editing_sig_id = Some(sig.id.clone());
                                     state.sig_banner = None;
