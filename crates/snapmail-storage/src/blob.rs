@@ -44,6 +44,26 @@ impl BlobStore {
         };
         Ok(fs::read(target)?)
     }
+
+    pub fn delete_if_exists(&self, path: &Path) -> Result<(), MailError> {
+        use std::path::Component;
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(MailError::Storage(format!(
+                "refusing to delete unsafe blob path: {}",
+                path.display()
+            )));
+        }
+        let target = self.root.join(path);
+        match fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(MailError::Io(e)),
+        }
+    }
 }
 
 pub fn compute_sha256_hex(data: &[u8]) -> String {

@@ -1,6 +1,13 @@
+use std::time::Duration;
+
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use snapmail_core::MailError;
+
+pub(crate) const POP3_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const POP3_DATA_TIMEOUT: Duration = Duration::from_secs(60);
+const POP3_MAX_LINE_BYTES: usize = 64 * 1024;
+const POP3_MAX_MULTILINE_BYTES: usize = 50 * 1024 * 1024;
 
 pub struct Pop3Transport<S> {
     reader: BufReader<S>,
@@ -19,9 +26,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Pop3Transport<S> {
 
     pub async fn send_command(&mut self, cmd: &str) -> Result<String, MailError> {
         let wire = format!("{cmd}\r\n");
-        let inner = self.reader.get_mut();
-        inner.write_all(wire.as_bytes()).await?;
-        inner.flush().await?;
+        tokio::time::timeout(POP3_CMD_TIMEOUT, async {
+            let inner = self.reader.get_mut();
+            inner.write_all(wire.as_bytes()).await?;
+            inner.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|_| MailError::Protocol("POP3 command write timed out".into()))??;
         self.read_status_line().await
     }
 
@@ -32,9 +44,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Pop3Transport<S> {
 
     async fn read_status_line(&mut self) -> Result<String, MailError> {
         let mut buf = Vec::with_capacity(128);
-        let n = self.reader.read_until(b'\n', &mut buf).await?;
+        let n = tokio::time::timeout(
+            POP3_CMD_TIMEOUT,
+            read_line_bounded(&mut self.reader, &mut buf, POP3_MAX_LINE_BYTES),
+        )
+        .await
+        .map_err(|_| MailError::Protocol("POP3 status line timed out".into()))??;
         if n == 0 {
             return Err(MailError::Protocol("unexpected EOF reading status line".into()));
+        }
+        if buf.len() > POP3_MAX_LINE_BYTES && !buf.ends_with(b"\n") {
+            return Err(MailError::Protocol("POP3 status line too long".into()));
         }
 
         let line = String::from_utf8_lossy(&buf)
@@ -51,30 +71,75 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Pop3Transport<S> {
     }
 
     async fn read_multiline_raw(&mut self) -> Result<Vec<u8>, MailError> {
-        let mut out = Vec::new();
-        let mut line = Vec::with_capacity(256);
+        tokio::time::timeout(POP3_DATA_TIMEOUT, async {
+            let mut out = Vec::new();
+            let mut line = Vec::with_capacity(256);
 
-        loop {
-            line.clear();
-            let n = self.reader.read_until(b'\n', &mut line).await?;
-            if n == 0 {
-                return Err(MailError::Protocol(
-                    "unexpected EOF reading multiline response".into(),
-                ));
+            loop {
+                line.clear();
+                let n = read_line_bounded(&mut self.reader, &mut line, POP3_MAX_LINE_BYTES).await?;
+                if n == 0 {
+                    return Err(MailError::Protocol(
+                        "unexpected EOF reading multiline response".into(),
+                    ));
+                }
+                if line.len() > POP3_MAX_LINE_BYTES && !line.ends_with(b"\n") {
+                    return Err(MailError::Protocol("POP3 multiline line too long".into()));
+                }
+
+                if line == b".\r\n" || line == b".\n" {
+                    break;
+                }
+
+                if line.starts_with(b"..") {
+                    out.extend_from_slice(&line[1..]);
+                } else {
+                    out.extend_from_slice(&line);
+                }
+
+                if out.len() > POP3_MAX_MULTILINE_BYTES {
+                    return Err(MailError::Protocol(
+                        "POP3 multiline response exceeds 50 MiB limit".into(),
+                    ));
+                }
             }
 
-            if line == b".\r\n" || line == b".\n" {
-                break;
-            }
+            Ok(out)
+        })
+        .await
+        .map_err(|_| MailError::Protocol("POP3 multiline response timed out".into()))?
+    }
+}
 
-            if line.starts_with(b"..") {
-                out.extend_from_slice(&line[1..]);
-            } else {
-                out.extend_from_slice(&line);
-            }
+async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
         }
-
-        Ok(out)
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = (pos + 1).min(max_bytes.saturating_add(1).saturating_sub(total));
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            total += take;
+            return Ok(total);
+        }
+        let remaining = max_bytes.saturating_add(1).saturating_sub(total);
+        if remaining == 0 {
+            return Ok(total);
+        }
+        let take = available.len().min(remaining);
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        total += take;
+        if total > max_bytes {
+            return Ok(total);
+        }
     }
 }
 

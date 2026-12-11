@@ -1,8 +1,7 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use cpui::Waker;
 use snapmail_core::{
@@ -16,7 +15,7 @@ use snapmail_mime::{
 use snapmail_pop3::{Pop3Client, Pop3Config, Pop3Security, Pop3TlsBackend, DEFAULT_POP3S_PORT};
 use snapmail_smtp::{SmtpClient, SmtpConfig, SmtpSecurity, SmtpTlsBackend};
 use snapmail_storage::{
-    compute_sha256_hex, load_pop3_password, load_smtp_password, store_account_passwords,
+    compute_sha256_hex, load_keyring_password_for_account, store_keyring_password_for_account,
     sync_account, MailStore,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -82,46 +81,113 @@ impl WorkerHandle {
 }
 
 pub fn load_startup_account_info() -> Option<Account> {
-    if let Ok(user) = env::var("SNAPMAIL_USER") {
-        let user = user.trim();
-        if !user.is_empty() {
-            let host = env::var("SNAPMAIL_HOST").unwrap_or_default();
-            let port = env::var("SNAPMAIL_PORT")
-                .ok()
-                .and_then(|p| p.trim().parse::<u16>().ok())
-                .unwrap_or(DEFAULT_POP3S_PORT);
-            let sec_env = env::var("SNAPMAIL_SECURITY").ok();
-            let security = Pop3Security::infer(port, sec_env.as_deref())
-                .unwrap_or(Pop3Security::ImplicitTls);
-            let protocol = match security {
-                Pop3Security::StartTls => "pop3-stls",
-                Pop3Security::ImplicitTls => "pop3s",
-            };
-            return Some(Account {
-                id: String::new(),
-                email: user.to_string(),
-                display_name: None,
-                host: host.trim().to_string(),
-                port,
-                username: user.to_string(),
-                protocol: protocol.to_string(),
-            });
-        }
-    }
-
     let data_dir = resolve_data_dir();
     let db_path = data_dir.join("snapmail.db");
     let blobs_dir = data_dir.join("blobs");
-    let store = MailStore::open(&db_path, &blobs_dir).ok()?;
-    store.list_accounts().ok()?.into_iter().next()
+    if let Ok(store) = MailStore::open(&db_path, &blobs_dir) {
+        if let Ok(Some(acc)) = select_active_account(&store) {
+            if acc.email != "demo@snapmail.local" {
+                return Some(acc);
+            }
+            if let Some(env_acc) = env_bootstrap_account() {
+                return Some(env_acc);
+            }
+            return Some(acc);
+        }
+    }
+
+    env_bootstrap_account()
+}
+
+fn env_bootstrap_account() -> Option<Account> {
+    let user = env::var("SNAPMAIL_USER").ok()?;
+    let user = user.trim();
+    if user.is_empty() {
+        return None;
+    }
+    let host = env::var("SNAPMAIL_HOST").unwrap_or_default();
+    let port = env::var("SNAPMAIL_PORT")
+        .ok()
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_POP3S_PORT);
+    let sec_env = env::var("SNAPMAIL_SECURITY").ok();
+    let security =
+        Pop3Security::infer(port, sec_env.as_deref()).unwrap_or(Pop3Security::ImplicitTls);
+    let protocol = match security {
+        Pop3Security::StartTls => "pop3-stls",
+        Pop3Security::ImplicitTls => "pop3s",
+    };
+    Some(Account {
+        id: String::new(),
+        email: user.to_string(),
+        display_name: None,
+        host: host.trim().to_string(),
+        port,
+        username: user.to_string(),
+        protocol: protocol.to_string(),
+    })
 }
 
 fn resolve_data_dir() -> PathBuf {
-    env::var("SNAPMAIL_DATA_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("data"))
+    if let Ok(custom) = env::var("SNAPMAIL_DATA_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = env::var("LOCALAPPDATA") {
+            let trimmed = local.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("SnapMail");
+            }
+        }
+        if let Ok(profile) = env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("AppData")
+                    .join("Local")
+                    .join("SnapMail");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("SnapMail");
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("SnapMail");
+            }
+        }
+        if let Ok(home) = env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".local")
+                    .join("share")
+                    .join("SnapMail");
+            }
+        }
+    }
+
+    PathBuf::from("data")
 }
 
 fn emit(tx: &UnboundedSender<WorkerEvent>, waker: &Waker, ev: AppEvent) {
@@ -149,12 +215,40 @@ pub(crate) fn coalesce_select_command(
     latest
 }
 
+enum InternalEvent {
+    SyncDone {
+        result: Result<Vec<MessageHeader>, MailError>,
+    },
+    SendDone {
+        draft_id: Option<String>,
+        message: OutgoingMessage,
+        result: Result<(String, Vec<u8>), MailError>,
+    },
+    TestDone(ConnectionTestResult),
+}
+
+fn emit_app_settings(
+    store: &MailStore,
+    data_dir: &Path,
+    tx: &UnboundedSender<WorkerEvent>,
+    waker: &Waker,
+) {
+    let mut settings: HashMap<String, String> = store.list_app_settings().unwrap_or_default();
+    let abs_dir = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    settings.insert("data_dir".to_string(), abs_dir.to_string_lossy().to_string());
+    emit(tx, waker, AppEvent::AppSettingsLoaded(settings));
+}
+
 async fn run_worker(
     mut cmd_rx: UnboundedReceiver<AppCommand>,
     event_tx: UnboundedSender<WorkerEvent>,
     waker: Waker,
 ) {
     let data_dir = resolve_data_dir();
+    if let Err(e) = fs::create_dir_all(&data_dir) {
+        emit(&event_tx, &waker, AppEvent::Error(e.to_string()));
+        return;
+    }
     let db_path = data_dir.join("snapmail.db");
     let blobs_dir = data_dir.join("blobs");
 
@@ -174,6 +268,7 @@ async fn run_worker(
         }
     };
 
+    emit_app_settings(&store, &data_dir, &event_tx, &waker);
     if let Ok(settings) = store.get_account_settings(&active_account.id) {
         emit(&event_tx, &waker, AppEvent::AccountSettingsLoaded(settings));
     }
@@ -192,6 +287,7 @@ async fn run_worker(
 
     let mut current_filter = MessageFilter {
         account_id: Some(active_account.id.clone()),
+        folder: Some(FOLDER_INBOX.to_string()),
         ..Default::default()
     };
     let mut prefetch_queue: VecDeque<String> = VecDeque::new();
@@ -208,8 +304,24 @@ async fn run_worker(
         }
     }
 
+    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
+    let mut is_syncing = false;
     let mut deferred: VecDeque<AppCommand> = VecDeque::new();
     loop {
+        if let Ok(ev) = internal_rx.try_recv() {
+            handle_internal_event(
+                ev,
+                &store,
+                &event_tx,
+                &waker,
+                &current_filter,
+                &active_account.id,
+                &mut prefetch_queue,
+                &mut is_syncing,
+            );
+            continue;
+        }
+
         let cmd = if let Some(c) = deferred.pop_front() {
             c
         } else if let Ok(c) = cmd_rx.try_recv() {
@@ -220,10 +332,30 @@ async fn run_worker(
             }
             tokio::task::yield_now().await;
             continue;
-        } else if let Some(c) = cmd_rx.recv().await {
-            c
         } else {
-            break;
+            tokio::select! {
+                maybe_ev = internal_rx.recv() => {
+                    if let Some(ev) = maybe_ev {
+                        handle_internal_event(
+                            ev,
+                            &store,
+                            &event_tx,
+                            &waker,
+                            &current_filter,
+                            &active_account.id,
+                            &mut prefetch_queue,
+                            &mut is_syncing,
+                        );
+                    }
+                    continue;
+                }
+                maybe_cmd = cmd_rx.recv() => {
+                    match maybe_cmd {
+                        Some(c) => c,
+                        None => break,
+                    }
+                }
+            }
         };
 
         match cmd {
@@ -266,37 +398,39 @@ async fn run_worker(
                 }
             }
             AppCommand::SyncAccount => {
+                if is_syncing {
+                    continue;
+                }
+                is_syncing = true;
                 emit(&event_tx, &waker, AppEvent::SyncStarted);
-                match run_pop3_sync(&store, &active_account).await {
-                    Ok(new_msgs) => {
-                        let count = new_msgs.len();
-                        for msg in new_msgs.iter().take(32) {
-                            prefetch_queue.push_back(msg.id.clone());
+                let db_path_c = db_path.clone();
+                let blobs_dir_c = blobs_dir.clone();
+                let acc_c = active_account.clone();
+                let tx_c = internal_tx.clone();
+                let handle = tokio::runtime::Handle::current();
+                tokio::task::spawn_blocking(move || {
+                    let result = match MailStore::open(&db_path_c, &blobs_dir_c) {
+                        Ok(task_store) => handle.block_on(run_pop3_sync(&task_store, &acc_c)),
+                        Err(e) => Err(e),
+                    };
+                    let _ = tx_c.send(InternalEvent::SyncDone { result });
+                });
+            }
+            AppCommand::SaveDraft(mut draft) => {
+                if draft.account_id.trim().is_empty() {
+                    draft.account_id = active_account.id.clone();
+                }
+                match store.upsert_draft(&draft) {
+                    Ok(saved) => {
+                        emit(&event_tx, &waker, AppEvent::DraftSaved(saved));
+                        if let Ok(folders) = store.list_folders_with_counts(Some(&active_account.id))
+                        {
+                            emit(&event_tx, &waker, AppEvent::FoldersLoaded(folders));
                         }
-                        for msg in new_msgs {
-                            emit(&event_tx, &waker, AppEvent::NewMessage(msg));
-                        }
-                        emit(&event_tx, &waker, AppEvent::SyncFinished(count));
-                        emit_messages_and_counts(
-                            &store,
-                            &event_tx,
-                            &waker,
-                            &current_filter,
-                            &active_account.id,
-                        );
                     }
                     Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
                 }
             }
-            AppCommand::SaveDraft(draft) => match store.upsert_draft(&draft) {
-                Ok(saved) => {
-                    emit(&event_tx, &waker, AppEvent::DraftSaved(saved));
-                    if let Ok(folders) = store.list_folders_with_counts(Some(&active_account.id)) {
-                        emit(&event_tx, &waker, AppEvent::FoldersLoaded(folders));
-                    }
-                }
-                Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
-            },
             AppCommand::DiscardDraft(id) => match store.delete_draft(&id) {
                 Ok(()) => {
                     emit(&event_tx, &waker, AppEvent::DraftDiscarded(id));
@@ -318,41 +452,29 @@ async fn run_worker(
                         ),
                     );
                 } else {
-                    match send_smtp_message(&store, &active_account, &message).await {
-                        Ok((msg_id_header, raw_eml)) => {
-                            if let Err(e) = store.save_sent_message(
-                                &active_account.id,
-                                &raw_eml,
-                                &message,
-                                &msg_id_header,
-                            ) {
-                                emit(
-                                    &event_tx,
-                                    &waker,
-                                    AppEvent::Error(format!(
-                                        "Sent over SMTP, but failed to save local copy: {e}"
-                                    )),
-                                );
-                            }
-                            if let Some(id) = draft_id {
-                                let _ = store.delete_draft(&id);
-                                emit(&event_tx, &waker, AppEvent::DraftDiscarded(id));
-                            }
-                            emit(
-                                &event_tx,
-                                &waker,
-                                AppEvent::SendFinished(format!(
-                                    "Sent to {}",
-                                    message.to.join(", ")
-                                )),
-                            );
-                            emit_messages_and_counts(
-                                &store,
-                                &event_tx,
-                                &waker,
-                                &current_filter,
-                                &active_account.id,
-                            );
+                    match store
+                        .get_account_settings(&active_account.id)
+                        .and_then(|settings| {
+                            let pass = resolve_smtp_password(&settings).ok_or_else(|| {
+                                MailError::Auth(format!(
+                                    "no SMTP password in keyring for {}",
+                                    settings.email
+                                ))
+                            })?;
+                            build_smtp_config_from_settings(&settings, pass)
+                        }) {
+                        Ok(cfg) => {
+                            let msg_c = message.clone();
+                            let tx_c = internal_tx.clone();
+                            tokio::spawn(async move {
+                                let mut client = SmtpClient::new(cfg);
+                                let result = client.send_message_returning_raw(&msg_c).await;
+                                let _ = tx_c.send(InternalEvent::SendDone {
+                                    draft_id,
+                                    message: msg_c,
+                                    result,
+                                });
+                            });
                         }
                         Err(e) => {
                             emit(&event_tx, &waker, AppEvent::Error(format!("Send failed: {e}")));
@@ -374,19 +496,34 @@ async fn run_worker(
                 }
                 match store.save_account_settings(&settings) {
                     Ok(saved) => {
-                        if let Err(e) = store_account_passwords(
-                            &saved.email,
-                            pop3_password.as_deref(),
-                            smtp_password.as_deref(),
-                        ) {
-                            emit(&event_tx, &waker, AppEvent::Error(e.to_string()));
-                        }
-                        if let Ok(accounts) = store.list_accounts() {
-                            if let Some(acc) = accounts.into_iter().find(|a| a.id == saved.id) {
-                                active_account = acc;
+                        let mut keyring_err: Option<MailError> = None;
+                        if let Some(pass) = pop3_password.as_deref().filter(|p| !p.is_empty()) {
+                            if let Err(e) =
+                                store_keyring_password_for_account(&saved.id, "pop3", pass)
+                            {
+                                keyring_err = Some(e);
                             }
                         }
-                        emit(&event_tx, &waker, AppEvent::AccountSettingsSaved(saved));
+                        if keyring_err.is_none() {
+                            if let Some(pass) = smtp_password.as_deref().filter(|p| !p.is_empty()) {
+                                if let Err(e) =
+                                    store_keyring_password_for_account(&saved.id, "smtp", pass)
+                                {
+                                    keyring_err = Some(e);
+                                }
+                            }
+                        }
+                        if let Some(err) = keyring_err {
+                            emit(&event_tx, &waker, AppEvent::Error(err.to_string()));
+                        } else {
+                            let _ = store.set_app_setting("active_account_id", &saved.id);
+                            if let Ok(accounts) = store.list_accounts() {
+                                if let Some(acc) = accounts.into_iter().find(|a| a.id == saved.id) {
+                                    active_account = acc;
+                                }
+                            }
+                            emit(&event_tx, &waker, AppEvent::AccountSettingsSaved(saved));
+                        }
                     }
                     Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
                 }
@@ -396,13 +533,16 @@ async fn run_worker(
                 pop3_password,
                 smtp_password,
             } => {
-                let res = test_account_connection(
-                    &settings,
-                    pop3_password.as_deref(),
-                    smtp_password.as_deref(),
-                )
-                .await;
-                emit(&event_tx, &waker, AppEvent::ConnectionTestFinished(res));
+                let tx_c = internal_tx.clone();
+                tokio::spawn(async move {
+                    let res = test_account_connection(
+                        &settings,
+                        pop3_password.as_deref(),
+                        smtp_password.as_deref(),
+                    )
+                    .await;
+                    let _ = tx_c.send(InternalEvent::TestDone(res));
+                });
             }
             AppCommand::LoadFolders => {
                 match store.list_folders_with_counts(Some(&active_account.id)) {
@@ -536,7 +676,7 @@ async fn run_worker(
                 ),
                 Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
             },
-            AppCommand::EmptyTrash => match store.empty_trash() {
+            AppCommand::EmptyTrash => match store.empty_trash(Some(&active_account.id)) {
                 Ok(deleted) => {
                     emit(&event_tx, &waker, AppEvent::TrashEmptied(deleted));
                     emit_messages_and_counts(
@@ -630,9 +770,7 @@ async fn run_worker(
                         emit(&event_tx, &waker, AppEvent::Error(e.to_string()));
                         continue;
                     }
-                    let safe_name = att
-                        .filename
-                        .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+                    let safe_name = sanitize_attachment_filename(&att.filename);
                     let dest_path = dir.join(safe_name);
                     if let Err(e) = fs::write(&dest_path, &att.bytes) {
                         emit(&event_tx, &waker, AppEvent::Error(e.to_string()));
@@ -653,6 +791,89 @@ async fn run_worker(
                 }
                 Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
             },
+            AppCommand::SaveAppSetting { key, value } => {
+                let k = key.trim();
+                if !k.is_empty() && k != "data_dir" {
+                    if let Err(e) = store.set_app_setting(k, &value) {
+                        emit(&event_tx, &waker, AppEvent::Error(e.to_string()));
+                    } else {
+                        emit_app_settings(&store, &data_dir, &event_tx, &waker);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_internal_event(
+    ev: InternalEvent,
+    store: &MailStore,
+    event_tx: &UnboundedSender<WorkerEvent>,
+    waker: &Waker,
+    current_filter: &MessageFilter,
+    active_account_id: &str,
+    prefetch_queue: &mut VecDeque<String>,
+    is_syncing: &mut bool,
+) {
+    match ev {
+        InternalEvent::SyncDone { result } => {
+            *is_syncing = false;
+            match result {
+                Ok(new_msgs) => {
+                    let count = new_msgs.len();
+                    for msg in new_msgs.iter().take(32) {
+                        prefetch_queue.push_back(msg.id.clone());
+                    }
+                    for msg in new_msgs {
+                        emit(event_tx, waker, AppEvent::NewMessage(msg));
+                    }
+                    emit(event_tx, waker, AppEvent::SyncFinished(count));
+                    emit_messages_and_counts(store, event_tx, waker, current_filter, active_account_id);
+                }
+                Err(e) => {
+                    emit_messages_and_counts(store, event_tx, waker, current_filter, active_account_id);
+                    emit(event_tx, waker, AppEvent::Error(e.to_string()));
+                }
+            }
+        }
+        InternalEvent::SendDone {
+            draft_id,
+            message,
+            result,
+        } => match result {
+            Ok((msg_id_header, raw_eml)) => {
+                if let Err(e) = store.save_sent_message(
+                    active_account_id,
+                    &raw_eml,
+                    &message,
+                    &msg_id_header,
+                ) {
+                    emit(
+                        event_tx,
+                        waker,
+                        AppEvent::Error(format!(
+                            "Sent over SMTP, but failed to save local copy: {e}"
+                        )),
+                    );
+                }
+                if let Some(id) = draft_id {
+                    let _ = store.delete_draft(&id);
+                    emit(event_tx, waker, AppEvent::DraftDiscarded(id));
+                }
+                emit(
+                    event_tx,
+                    waker,
+                    AppEvent::SendFinished(format!("Sent to {}", message.to.join(", "))),
+                );
+                emit_messages_and_counts(store, event_tx, waker, current_filter, active_account_id);
+            }
+            Err(e) => {
+                emit(event_tx, waker, AppEvent::Error(format!("Send failed: {e}")));
+            }
+        },
+        InternalEvent::TestDone(res) => {
+            emit(event_tx, waker, AppEvent::ConnectionTestFinished(res));
         }
     }
 }
@@ -683,24 +904,38 @@ fn env_insecure_tls() -> bool {
         .unwrap_or(false)
 }
 
+fn env_non_empty(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(val) = env::var(key) {
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_pop3_password(settings: &AccountSettings) -> Option<String> {
+    load_keyring_password_for_account(&settings.id, Some(&settings.email), "pop3")
+        .or_else(|| env_non_empty(&["SNAPMAIL_POP3_PASS", "SNAPMAIL_PASS"]))
+}
+
+fn resolve_smtp_password(settings: &AccountSettings) -> Option<String> {
+    load_keyring_password_for_account(&settings.id, Some(&settings.email), "smtp")
+        .or_else(|| env_non_empty(&["SNAPMAIL_SMTP_PASS", "SNAPMAIL_PASS"]))
+}
+
 fn build_pop3_config_from_settings(
     settings: &AccountSettings,
     password: String,
 ) -> Result<Pop3Config, MailError> {
-    let sec_env = env::var("SNAPMAIL_SECURITY").ok();
-    let (security, default_backend) = match settings.pop3_tls {
+    let (security, tls_backend) = match settings.pop3_tls {
         TlsMode::ImplicitTls => (Pop3Security::ImplicitTls, Pop3TlsBackend::Auto),
         TlsMode::StartTls => (Pop3Security::StartTls, Pop3TlsBackend::Auto),
-        TlsMode::LegacyTls => (Pop3Security::ImplicitTls, Pop3TlsBackend::NativeTls),
-    };
-    let security = if sec_env.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        Pop3Security::infer(settings.pop3_port, sec_env.as_deref())?
-    } else {
-        security
-    };
-    let tls_backend = match env::var("SNAPMAIL_TLS_BACKEND").ok() {
-        Some(v) if !v.trim().is_empty() => Pop3TlsBackend::from_env_str(Some(&v))?,
-        _ => default_backend,
+        TlsMode::LegacyTls => (
+            Pop3Security::infer(settings.pop3_port, None).unwrap_or(Pop3Security::ImplicitTls),
+            Pop3TlsBackend::NativeTls,
+        ),
     };
     let accept_invalid = settings.allow_insecure_tls || env_insecure_tls();
 
@@ -721,37 +956,20 @@ fn build_smtp_config_from_settings(
     settings: &AccountSettings,
     password: String,
 ) -> Result<SmtpConfig, MailError> {
-    let host = env::var("SNAPMAIL_SMTP_HOST")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if settings.smtp_host.trim().is_empty() {
-                settings.pop3_host.clone()
-            } else {
-                settings.smtp_host.clone()
-            }
-        });
+    let host = if settings.smtp_host.trim().is_empty() {
+        settings.pop3_host.clone()
+    } else {
+        settings.smtp_host.clone()
+    };
 
-    let port = env::var("SNAPMAIL_SMTP_PORT")
-        .ok()
-        .and_then(|p| p.trim().parse::<u16>().ok())
-        .unwrap_or(settings.smtp_port);
-
-    let sec_env = env::var("SNAPMAIL_SMTP_SECURITY").ok();
-    let (security, default_backend) = match settings.smtp_tls {
+    let port = settings.smtp_port;
+    let (security, tls_backend) = match settings.smtp_tls {
         TlsMode::ImplicitTls => (SmtpSecurity::ImplicitTls, SmtpTlsBackend::Auto),
         TlsMode::StartTls => (SmtpSecurity::StartTls, SmtpTlsBackend::Auto),
-        TlsMode::LegacyTls => (SmtpSecurity::StartTls, SmtpTlsBackend::NativeTls),
-    };
-    let security = if sec_env.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        SmtpSecurity::infer(port, sec_env.as_deref())?
-    } else {
-        security
-    };
-    let tls_backend = match env::var("SNAPMAIL_TLS_BACKEND").ok() {
-        Some(v) if !v.trim().is_empty() => SmtpTlsBackend::from_env_str(Some(&v))?,
-        _ => default_backend,
+        TlsMode::LegacyTls => (
+            SmtpSecurity::infer(port, None).unwrap_or(SmtpSecurity::StartTls),
+            SmtpTlsBackend::NativeTls,
+        ),
     };
     let accept_invalid = settings.allow_insecure_tls || env_insecure_tls();
 
@@ -776,7 +994,7 @@ async fn test_account_connection(
     let pop3_pass = pop3_password
         .filter(|p| !p.is_empty())
         .map(str::to_string)
-        .or_else(|| load_pop3_password(&settings.email));
+        .or_else(|| resolve_pop3_password(settings));
 
     let (pop3_ok, pop3_message) = match pop3_pass {
         None => (
@@ -795,7 +1013,7 @@ async fn test_account_connection(
     let smtp_pass = smtp_password
         .filter(|p| !p.is_empty())
         .map(str::to_string)
-        .or_else(|| load_smtp_password(&settings.email))
+        .or_else(|| resolve_smtp_password(settings))
         .or_else(|| {
             pop3_password
                 .filter(|p| !p.is_empty())
@@ -824,21 +1042,47 @@ async fn test_account_connection(
     }
 }
 
-async fn send_smtp_message(
-    store: &MailStore,
-    account: &Account,
-    message: &OutgoingMessage,
-) -> Result<(String, Vec<u8>), MailError> {
-    let settings = store.get_account_settings(&account.id)?;
-    let pass = load_smtp_password(&settings.email).ok_or_else(|| {
-        MailError::Auth(format!("no SMTP password in keyring for {}", settings.email))
-    })?;
-    let cfg = build_smtp_config_from_settings(&settings, pass)?;
-    let mut client = SmtpClient::new(cfg);
-    client.send_message_returning_raw(message).await
+fn select_active_account(store: &MailStore) -> Result<Option<Account>, MailError> {
+    let accounts = store.list_accounts()?;
+    if accounts.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(Some(active_id)) = store.get_app_setting("active_account_id") {
+        if let Some(found) = accounts.iter().find(|a| a.id == active_id) {
+            return Ok(Some(found.clone()));
+        }
+    }
+    if let Some(non_demo) = accounts.iter().find(|a| a.email != "demo@snapmail.local") {
+        return Ok(Some(non_demo.clone()));
+    }
+    Ok(accounts.into_iter().next())
 }
 
 fn ensure_initial_account(store: &MailStore) -> Result<Account, MailError> {
+    if let Some(existing) = select_active_account(store)? {
+        if existing.email != "demo@snapmail.local" {
+            return Ok(existing);
+        }
+        if let (Ok(host), Ok(user)) = (env::var("SNAPMAIL_HOST"), env::var("SNAPMAIL_USER")) {
+            if !host.trim().is_empty() && !user.trim().is_empty() {
+                let port = env::var("SNAPMAIL_PORT")
+                    .ok()
+                    .and_then(|p| p.trim().parse::<u16>().ok())
+                    .unwrap_or(DEFAULT_POP3S_PORT);
+                let sec_env = env::var("SNAPMAIL_SECURITY").ok();
+                let security = Pop3Security::infer(port, sec_env.as_deref())?;
+                let protocol = match security {
+                    Pop3Security::StartTls => "pop3-stls",
+                    Pop3Security::ImplicitTls => "pop3s",
+                };
+                let acc = store.upsert_account(user.trim(), protocol, host.trim(), port)?;
+                let _ = store.set_app_setting("active_account_id", &acc.id);
+                return Ok(acc);
+            }
+        }
+        return Ok(existing);
+    }
+
     if let (Ok(host), Ok(user)) = (env::var("SNAPMAIL_HOST"), env::var("SNAPMAIL_USER")) {
         if !host.trim().is_empty() && !user.trim().is_empty() {
             let port = env::var("SNAPMAIL_PORT")
@@ -851,17 +1095,15 @@ fn ensure_initial_account(store: &MailStore) -> Result<Account, MailError> {
                 Pop3Security::StartTls => "pop3-stls",
                 Pop3Security::ImplicitTls => "pop3s",
             };
-            return store.upsert_account(user.trim(), protocol, host.trim(), port);
+            let acc = store.upsert_account(user.trim(), protocol, host.trim(), port)?;
+            let _ = store.set_app_setting("active_account_id", &acc.id);
+            return Ok(acc);
         }
-    }
-
-    let accounts = store.list_accounts()?;
-    if let Some(acc) = accounts.into_iter().next() {
-        return Ok(acc);
     }
 
     let demo = store.upsert_account("demo@snapmail.local", "pop3s", "offline.local", 995)?;
     seed_demo_messages(store, &demo.id)?;
+    let _ = store.set_app_setting("active_account_id", &demo.id);
     Ok(demo)
 }
 
@@ -876,7 +1118,7 @@ async fn run_pop3_sync(
     }
 
     let settings = store.get_account_settings(&account.id)?;
-    let password = load_pop3_password(&settings.email).ok_or_else(|| {
+    let password = resolve_pop3_password(&settings).ok_or_else(|| {
         MailError::Auth(format!("no POP3 password in keyring for {}", settings.email))
     })?;
     let cfg = build_pop3_config_from_settings(&settings, password)?;
@@ -1027,23 +1269,47 @@ fn open_message_html(store: &MailStore, message_id: &str) -> Result<(), MailErro
     open_path_in_os(&file_path)
 }
 
-fn open_path_in_os(path: &Path) -> Result<(), MailError> {
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn()?;
+fn sanitize_attachment_filename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '&' | '^' | '%' | '!' | ';'
+                )
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "attachment.bin".to_string();
     }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open").arg(path).spawn()?;
+    let stem = trimmed.split('.').next().unwrap_or("");
+    let upper = stem.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if is_reserved {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        Command::new("xdg-open").arg(path).spawn()?;
-    }
+}
 
-    Ok(())
+fn open_path_in_os(path: &Path) -> Result<(), MailError> {
+    open::that_detached(path).map_err(|e| MailError::Other(e.to_string()))
 }
 
 fn build_demo_logo_base64() -> String {
@@ -1270,5 +1536,47 @@ mod tests {
         assert_eq!(latest, "msg-4");
         assert_eq!(deferred.len(), 1);
         assert_eq!(deferred.pop_front(), Some(AppCommand::LoadMessages));
+    }
+
+    #[test]
+    fn sanitize_attachment_filename_blocks_traversal_reserved_and_shell_chars() {
+        assert_eq!(
+            sanitize_attachment_filename("../../evil&calc.pdf"),
+            "evil_calc.pdf"
+        );
+        assert_eq!(sanitize_attachment_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_attachment_filename(".."), "attachment.bin");
+        assert_eq!(sanitize_attachment_filename("a^b%c!d;e.txt"), "a_b_c_d_e.txt");
+    }
+
+    #[test]
+    fn legacy_tls_infers_port_security() {
+        let mut settings = AccountSettings::default();
+        settings.pop3_host = "mail.example.com".into();
+        settings.pop3_port = 110;
+        settings.pop3_tls = TlsMode::LegacyTls;
+        settings.smtp_host = "mail.example.com".into();
+        settings.smtp_port = 465;
+        settings.smtp_tls = TlsMode::LegacyTls;
+
+        let pop3 = build_pop3_config_from_settings(&settings, "pw".into()).unwrap();
+        assert_eq!(pop3.security, Pop3Security::StartTls);
+        assert_eq!(pop3.tls_backend, Pop3TlsBackend::NativeTls);
+
+        let smtp = build_smtp_config_from_settings(&settings, "pw".into()).unwrap();
+        assert_eq!(smtp.security, SmtpSecurity::ImplicitTls);
+        assert_eq!(smtp.tls_backend, SmtpTlsBackend::NativeTls);
+    }
+
+    #[test]
+    fn resolve_data_dir_is_absolute_on_windows_when_env_unset() {
+        if env::var("SNAPMAIL_DATA_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
+            let dir = resolve_data_dir();
+            assert!(dir.is_absolute(), "expected absolute data dir, got {dir:?}");
+        }
     }
 }

@@ -48,11 +48,33 @@ pub fn encode_base64_wrapped(input: &[u8]) -> String {
     out
 }
 
+pub fn sanitize_header_value(input: &str) -> String {
+    input.chars().filter(|&c| c != '\r' && c != '\n').collect()
+}
+
+fn sanitize_quoted_param(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '"' && c != '\\')
+        .collect()
+}
+
+fn format_message_id_token(token: &str) -> Option<String> {
+    let cleaned = sanitize_header_value(token);
+    let inner = cleaned
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    (!inner.is_empty()).then(|| format!("<{inner}>"))
+}
+
 pub fn encode_rfc2047_utf8(text: &str) -> String {
-    if text.is_ascii() {
-        return text.to_string();
+    let clean = sanitize_header_value(text);
+    if clean.is_ascii() {
+        return clean;
     }
-    format!("=?UTF-8?B?{}?=", encode_base64(text.as_bytes()))
+    format!("=?UTF-8?B?{}?=", encode_base64(clean.as_bytes()))
 }
 
 pub fn build_rfc5322_message(msg: &OutgoingMessage) -> Vec<u8> {
@@ -60,34 +82,58 @@ pub fn build_rfc5322_message(msg: &OutgoingMessage) -> Vec<u8> {
 }
 
 pub fn build_rfc5322_message_with_id(msg: &OutgoingMessage) -> (String, Vec<u8>) {
-    let from_bare = extract_bare_email(&msg.from);
-    let domain = from_bare.split('@').nth(1).unwrap_or("snapmail.local");
+    let from_bare = sanitize_header_value(&extract_bare_email(&msg.from));
+    let domain = from_bare
+        .split('@')
+        .nth(1)
+        .and_then(|d| d.split_whitespace().next())
+        .filter(|d| !d.is_empty())
+        .unwrap_or("snapmail.local");
     let bare_msg_id = format!("{}@{}", new_id(), domain);
     let msg_id = format!("<{bare_msg_id}>");
     let date_hdr = Local::now().to_rfc2822();
 
     let mut out = String::with_capacity(512 + msg.plain_body.len());
-    out.push_str(&format!("From: {}\r\n", msg.from.trim()));
+    let from_hdr = sanitize_header_value(msg.from.trim());
+    out.push_str(&format!("From: {from_hdr}\r\n"));
     if !msg.to.is_empty() {
-        out.push_str(&format!("To: {}\r\n", msg.to.join(", ")));
+        let to_list: Vec<String> = msg
+            .to
+            .iter()
+            .map(|s| sanitize_header_value(s.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !to_list.is_empty() {
+            out.push_str(&format!("To: {}\r\n", to_list.join(", ")));
+        }
     }
     if !msg.cc.is_empty() {
-        out.push_str(&format!("Cc: {}\r\n", msg.cc.join(", ")));
+        let cc_list: Vec<String> = msg
+            .cc
+            .iter()
+            .map(|s| sanitize_header_value(s.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cc_list.is_empty() {
+            out.push_str(&format!("Cc: {}\r\n", cc_list.join(", ")));
+        }
     }
     out.push_str(&format!("Subject: {}\r\n", encode_rfc2047_utf8(&msg.subject)));
     out.push_str(&format!("Date: {date_hdr}\r\n"));
     out.push_str(&format!("Message-ID: {msg_id}\r\n"));
 
     if let Some(ref reply_to) = msg.in_reply_to {
-        let t = reply_to.trim();
-        if !t.is_empty() {
-            out.push_str(&format!("In-Reply-To: {t}\r\n"));
+        if let Some(formatted) = format_message_id_token(reply_to) {
+            out.push_str(&format!("In-Reply-To: {formatted}\r\n"));
         }
     }
     if let Some(ref refs) = msg.references {
-        let t = refs.trim();
-        if !t.is_empty() {
-            out.push_str(&format!("References: {t}\r\n"));
+        let formatted_refs: Vec<String> = refs
+            .split_whitespace()
+            .filter_map(format_message_id_token)
+            .collect();
+        if !formatted_refs.is_empty() {
+            out.push_str(&format!("References: {}\r\n", formatted_refs.join(" ")));
         }
     }
     out.push_str("MIME-Version: 1.0\r\n");
@@ -114,11 +160,12 @@ pub fn build_rfc5322_message_with_id(msg: &OutgoingMessage) -> (String, Vec<u8>)
         out.push_str("\r\n");
 
         for att in &msg.attachments {
-            let encoded_name = encode_rfc2047_utf8(&att.filename);
+            let safe_name = sanitize_quoted_param(&att.filename);
+            let encoded_name = sanitize_quoted_param(&encode_rfc2047_utf8(&safe_name));
+            let safe_ct = sanitize_header_value(&att.content_type);
             out.push_str(&format!("--{boundary}\r\n"));
             out.push_str(&format!(
-                "Content-Type: {}; name=\"{encoded_name}\"\r\n",
-                att.content_type
+                "Content-Type: {safe_ct}; name=\"{encoded_name}\"\r\n"
             ));
             out.push_str(&format!(
                 "Content-Disposition: attachment; filename=\"{encoded_name}\"\r\n"
@@ -163,4 +210,60 @@ pub fn dot_stuff_for_smtp(raw: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(b".\r\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snapmail_core::OutgoingAttachment;
+
+    #[test]
+    fn strips_crlf_and_escapes_quotes_in_mime_headers() {
+        let msg = OutgoingMessage {
+            from: "sender@example.com\r\nBcc: evil@attacker.com".into(),
+            to: vec!["to@example.com\r\nX-Injected: 1".into()],
+            cc: vec!["cc@example.com\nX-Injected: 2".into()],
+            bcc: Vec::new(),
+            subject: "Hello\r\nBcc: evil@attacker.com".into(),
+            plain_body: "Body".into(),
+            in_reply_to: Some("id1@example.com\r\nX-Bad: 1".into()),
+            references: Some("id0@example.com\nid1@example.com".into()),
+            attachments: vec![OutgoingAttachment {
+                filename: "evil\";\r\nX-Bad: 1\\test.txt".into(),
+                content_type: "text/plain\r\nX-CT-Bad: 1".into(),
+                bytes: b"hi".to_vec(),
+            }],
+        };
+
+        let raw = String::from_utf8(build_rfc5322_message(&msg)).expect("utf8");
+        let headers_end = raw.find("\r\n\r\n").expect("header separator");
+        let headers = &raw[..headers_end];
+        for line in headers.split("\r\n") {
+            assert!(!line.starts_with("Bcc:"), "unexpected injected Bcc: {line}");
+            assert!(!line.starts_with("X-Injected:"), "unexpected injected header: {line}");
+            assert!(!line.starts_with("X-Bad:"), "unexpected injected header: {line}");
+            assert!(!line.starts_with("X-CT-Bad:"), "unexpected injected header: {line}");
+        }
+        assert!(!raw.contains("filename=\"evil\""));
+        assert!(!raw.contains("\\test.txt"));
+    }
+
+    #[test]
+    fn formats_in_reply_to_and_references_with_rfc5322_brackets() {
+        let msg = OutgoingMessage {
+            from: "a@example.com".into(),
+            to: vec!["b@example.com".into()],
+            subject: "Re: Test".into(),
+            plain_body: "Hi".into(),
+            in_reply_to: Some("parent123@example.com".into()),
+            references: Some("<root@example.com> parent123@example.com".into()),
+            ..Default::default()
+        };
+
+        let raw = String::from_utf8(build_rfc5322_message(&msg)).expect("utf8");
+        assert!(raw.contains("In-Reply-To: <parent123@example.com>\r\n"));
+        assert!(raw.contains("References: <root@example.com> <parent123@example.com>\r\n"));
+        assert!(!raw.contains("<<"));
+        assert!(!raw.contains(">>"));
+    }
 }

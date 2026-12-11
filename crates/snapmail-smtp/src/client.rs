@@ -1,6 +1,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rustls::pki_types::ServerName;
@@ -8,6 +9,11 @@ use rustls::ClientConfig;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+
+const SMTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SMTP_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+const SMTP_DATA_TIMEOUT: Duration = Duration::from_secs(60);
+const SMTP_MAX_LINE_BYTES: usize = 64 * 1024;
 
 use snapmail_core::{MailError, OutgoingMessage, OutgoingProvider};
 
@@ -92,12 +98,16 @@ impl SmtpClient {
         security: SmtpSecurity,
     ) -> Result<TcpStream, MailError> {
         let addr = format!("{host}:{port}");
-        let mut tcp = TcpStream::connect(&addr)
+        let mut tcp = tokio::time::timeout(SMTP_CONNECT_TIMEOUT, TcpStream::connect(&addr))
             .await
+            .map_err(|_| MailError::Connection(format!("{addr}: connection timed out")))?
             .map_err(|e| MailError::Connection(format!("{addr}: {e}")))?;
 
         if security == SmtpSecurity::StartTls {
-            let (code, lines) = read_unbuffered_smtp_response(&mut tcp).await?;
+            let (code, lines) =
+                tokio::time::timeout(SMTP_CMD_TIMEOUT, read_unbuffered_smtp_response(&mut tcp))
+                    .await
+                    .map_err(|_| MailError::Protocol("SMTP greeting timed out".into()))??;
             if code != 220 {
                 return Err(MailError::Protocol(format!(
                     "expected 220 greeting, got {code} {}",
@@ -105,9 +115,18 @@ impl SmtpClient {
                 )));
             }
 
-            tcp.write_all(b"EHLO snapmail.local\r\n").await?;
-            tcp.flush().await?;
-            let (ehlo_code, ehlo_lines) = read_unbuffered_smtp_response(&mut tcp).await?;
+            tokio::time::timeout(SMTP_CMD_TIMEOUT, async {
+                tcp.write_all(b"EHLO snapmail.local\r\n").await?;
+                tcp.flush().await?;
+                Ok::<(), std::io::Error>(())
+            })
+            .await
+            .map_err(|_| MailError::Protocol("SMTP EHLO write timed out".into()))??;
+
+            let (ehlo_code, ehlo_lines) =
+                tokio::time::timeout(SMTP_CMD_TIMEOUT, read_unbuffered_smtp_response(&mut tcp))
+                    .await
+                    .map_err(|_| MailError::Protocol("SMTP EHLO response timed out".into()))??;
             if ehlo_code != 250 {
                 return Err(MailError::Protocol(format!(
                     "EHLO failed: {ehlo_code} {}",
@@ -115,9 +134,18 @@ impl SmtpClient {
                 )));
             }
 
-            tcp.write_all(b"STARTTLS\r\n").await?;
-            tcp.flush().await?;
-            let (stls_code, stls_lines) = read_unbuffered_smtp_response(&mut tcp).await?;
+            tokio::time::timeout(SMTP_CMD_TIMEOUT, async {
+                tcp.write_all(b"STARTTLS\r\n").await?;
+                tcp.flush().await?;
+                Ok::<(), std::io::Error>(())
+            })
+            .await
+            .map_err(|_| MailError::Protocol("SMTP STARTTLS write timed out".into()))??;
+
+            let (stls_code, stls_lines) =
+                tokio::time::timeout(SMTP_CMD_TIMEOUT, read_unbuffered_smtp_response(&mut tcp))
+                    .await
+                    .map_err(|_| MailError::Protocol("SMTP STARTTLS response timed out".into()))??;
             if stls_code != 220 {
                 return Err(MailError::Protocol(format!(
                     "STARTTLS rejected: {stls_code} {}",
@@ -146,9 +174,9 @@ impl SmtpClient {
         )
         .await?;
 
-        let tls_stream = connector
-            .connect(server_name, tcp)
+        let tls_stream = tokio::time::timeout(SMTP_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
             .await
+            .map_err(|_| MailError::Tls("SMTP TLS handshake timed out".into()))?
             .map_err(|e| MailError::Tls(e.to_string()))?;
 
         Ok(SmtpStream::Rustls(tls_stream))
@@ -173,9 +201,9 @@ impl SmtpClient {
         )
         .await?;
 
-        let tls_stream = connector
-            .connect(&self.config.host, tcp)
+        let tls_stream = tokio::time::timeout(SMTP_CONNECT_TIMEOUT, connector.connect(&self.config.host, tcp))
             .await
+            .map_err(|_| MailError::Tls("SMTP TLS handshake timed out".into()))?
             .map_err(|e| MailError::Tls(e.to_string()))?;
 
         Ok(SmtpStream::Native(tls_stream))
@@ -270,9 +298,14 @@ impl SmtpClient {
             ));
         }
 
+        let from_bare = extract_bare_email(&msg.from);
+        validate_no_crlf("MAIL FROM", &from_bare)?;
+        for rcpt in &recipients {
+            validate_no_crlf("RCPT TO", rcpt)?;
+        }
+
         let mut reader = self.connect_and_auth().await?;
 
-        let from_bare = extract_bare_email(&msg.from);
         let (mail_code, mail_lines) =
             send_smtp_cmd(&mut reader, &format!("MAIL FROM:<{from_bare}>")).await?;
         if mail_code != 250 {
@@ -303,11 +336,19 @@ impl SmtpClient {
 
         let (message_id_header, raw_mime) = build_rfc5322_message_with_id(msg);
         let stuffed = dot_stuff_for_smtp(&raw_mime);
-        let inner = reader.get_mut();
-        inner.write_all(&stuffed).await?;
-        inner.flush().await?;
+        tokio::time::timeout(SMTP_DATA_TIMEOUT, async {
+            let inner = reader.get_mut();
+            inner.write_all(&stuffed).await?;
+            inner.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|_| MailError::Protocol("SMTP DATA write timed out".into()))??;
 
-        let (done_code, done_lines) = read_smtp_response(&mut reader).await?;
+        let (done_code, done_lines) =
+            tokio::time::timeout(SMTP_DATA_TIMEOUT, read_smtp_response(&mut reader))
+                .await
+                .map_err(|_| MailError::Protocol("SMTP DATA response timed out".into()))??;
         if done_code != 250 {
             return Err(MailError::Protocol(format!(
                 "message rejected after DATA: {done_code} {}",
@@ -409,15 +450,31 @@ async fn authenticate(
     Ok(())
 }
 
+fn validate_no_crlf(label: &str, value: &str) -> Result<(), MailError> {
+    if value.contains('\r') || value.contains('\n') {
+        return Err(MailError::Protocol(format!(
+            "{label} contains forbidden CR/LF characters"
+        )));
+    }
+    Ok(())
+}
+
 async fn send_smtp_cmd(
     reader: &mut BufReader<SmtpStream>,
     cmd: &str,
 ) -> Result<(u16, Vec<String>), MailError> {
     let wire = format!("{cmd}\r\n");
-    let inner = reader.get_mut();
-    inner.write_all(wire.as_bytes()).await?;
-    inner.flush().await?;
-    read_smtp_response(reader).await
+    tokio::time::timeout(SMTP_CMD_TIMEOUT, async {
+        let inner = reader.get_mut();
+        inner.write_all(wire.as_bytes()).await?;
+        inner.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| MailError::Protocol("SMTP command write timed out".into()))??;
+    tokio::time::timeout(SMTP_CMD_TIMEOUT, read_smtp_response(reader))
+        .await
+        .map_err(|_| MailError::Protocol("SMTP response timed out".into()))?
 }
 
 fn parse_smtp_line(raw: &[u8]) -> Result<(u16, bool, String), MailError> {
@@ -433,9 +490,16 @@ fn parse_smtp_line(raw: &[u8]) -> Result<(u16, bool, String), MailError> {
     let code = code_str
         .parse::<u16>()
         .map_err(|_| MailError::Protocol(format!("invalid SMTP code in line: {line}")))?;
-    let sep = bytes.get(3).copied().unwrap_or(b' ');
-    let has_more = sep == b'-';
-    let text = if bytes.len() > 4 {
+    let sep = bytes.get(3).copied();
+    if let Some(s) = sep {
+        if !matches!(s, b' ' | b'-') {
+            return Err(MailError::Protocol(format!(
+                "invalid SMTP separator in line: {line}"
+            )));
+        }
+    }
+    let has_more = sep == Some(b'-');
+    let text = if bytes.len() > 4 && line.is_char_boundary(4) {
         line[4..].to_string()
     } else {
         String::new()
@@ -451,14 +515,49 @@ async fn read_smtp_response(
 
     loop {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf).await?;
+        let n = read_line_bounded(reader, &mut buf, SMTP_MAX_LINE_BYTES).await?;
         if n == 0 {
             return Err(MailError::Protocol("unexpected EOF reading SMTP response".into()));
+        }
+        if buf.len() > SMTP_MAX_LINE_BYTES && !buf.ends_with(b"\n") {
+            return Err(MailError::Protocol("SMTP response line too long".into()));
         }
         let (code, has_more, text) = parse_smtp_line(&buf)?;
         lines.push(text);
         if !has_more {
             return Ok((code, lines));
+        }
+    }
+}
+
+async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = (pos + 1).min(max_bytes.saturating_add(1).saturating_sub(total));
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            total += take;
+            return Ok(total);
+        }
+        let remaining = max_bytes.saturating_add(1).saturating_sub(total);
+        if remaining == 0 {
+            return Ok(total);
+        }
+        let take = available.len().min(remaining);
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        total += take;
+        if total > max_bytes {
+            return Ok(total);
         }
     }
 }
@@ -492,5 +591,27 @@ async fn read_unbuffered_smtp_response(
         if !has_more {
             return Ok((code, lines));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_smtp_line_does_not_panic_on_multibyte_utf8_at_byte_3() {
+        let res = parse_smtp_line(b"250\xc3\xa9\r\n");
+        assert!(res.is_err());
+        let ok = parse_smtp_line(b"250-\xc3\xa9\r\n").expect("valid continuation");
+        assert_eq!(ok.0, 250);
+        assert!(ok.1);
+        assert_eq!(ok.2, "é");
+    }
+
+    #[test]
+    fn validate_no_crlf_rejects_command_injection() {
+        assert!(validate_no_crlf("MAIL FROM", "a@b.com\r\nRCPT TO:<evil@b.com>").is_err());
+        assert!(validate_no_crlf("RCPT TO", "a@b.com\nDATA").is_err());
+        assert!(validate_no_crlf("MAIL FROM", "a@b.com").is_ok());
     }
 }

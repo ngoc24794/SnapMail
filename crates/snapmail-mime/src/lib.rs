@@ -16,6 +16,7 @@ pub struct ParsedEmail {
     pub subject: String,
     pub sender: String,
     pub to: String,
+    pub cc: Option<String>,
     pub date_ts: i64,
     pub plain_body: String,
     pub html_body: Option<String>,
@@ -51,6 +52,7 @@ pub fn parse_raw_email(raw: &[u8]) -> Result<ParsedEmail, MailError> {
         .unwrap_or_else(|| "(Unknown Sender)".to_string());
 
     let to = format_address_list(message.to()).unwrap_or_default();
+    let cc = format_address_list(message.cc()).filter(|s| !s.is_empty());
 
     let date_ts = message.date().map(|dt| dt.to_timestamp()).unwrap_or(0);
 
@@ -104,6 +106,7 @@ pub fn parse_raw_email(raw: &[u8]) -> Result<ParsedEmail, MailError> {
         subject,
         sender,
         to,
+        cc,
         date_ts,
         plain_body,
         html_body,
@@ -1074,5 +1077,24 @@ mod tests {
         assert_eq!(extracted.filename, "report.pdf");
         assert_eq!(extracted.bytes, b"%PDF-1.4\n");
         assert!(extract_attachment(raw.as_bytes(), 1).is_err());
+    }
+
+    #[test]
+    fn parses_cc_header_list() {
+        let raw = concat!(
+            "From: Alice <alice@example.com>\r\n",
+            "To: Bob <bob@example.com>\r\n",
+            "Cc: Carol <carol@example.com>, dave@example.com\r\n",
+            "Subject: Cc Test\r\n\r\n",
+            "Hello\r\n"
+        );
+        let parsed = parse_raw_email(raw.as_bytes()).expect("parse email with cc");
+        let cc = parsed.cc.expect("expected cc");
+        assert!(cc.contains("carol@example.com"));
+        assert!(cc.contains("dave@example.com"));
+
+        let raw_no_cc = "From: a@b.com\r\nTo: c@d.com\r\nSubject: No Cc\r\n\r\nHi\r\n";
+        let parsed_no_cc = parse_raw_email(raw_no_cc.as_bytes()).expect("parse email without cc");
+        assert!(parsed_no_cc.cc.is_none());
     }
 }

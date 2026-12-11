@@ -288,6 +288,11 @@ impl Theme {
         } else {
             cpui::Theme::light()
         };
+        let selection = if self.is_dark {
+            Color::hex(0x6366F1).alpha(0.50)
+        } else {
+            Color::hex(0x3B82F6).alpha(0.32)
+        };
         cpui::Theme {
             background: self.surface,
             foreground: self.on_surface,
@@ -303,7 +308,7 @@ impl Theme {
             secondary: self.surface_hover,
             secondary_foreground: self.on_surface,
             danger: self.error,
-            selection: self.primary_tint,
+            selection,
             font_size: BODY_MD,
             font_size_sm: BODY_SM,
             font_size_heading: HEADLINE_LG,
