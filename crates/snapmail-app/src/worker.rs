@@ -947,7 +947,12 @@ fn handle_internal_event(
                     let _ = store.delete_draft(&id);
                     emit(event_tx, waker, AppEvent::DraftDiscarded(id));
                 }
-                for addr_str in message.to.iter().chain(message.cc.iter()) {
+                for addr_str in message
+                    .to
+                    .iter()
+                    .chain(message.cc.iter())
+                    .chain(message.bcc.iter())
+                {
                     for (name, email) in parse_email_addresses(addr_str) {
                         let _ = store.touch_or_insert_contact(&name, &email, true);
                     }

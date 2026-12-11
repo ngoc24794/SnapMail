@@ -35,18 +35,21 @@ Modern desktop email clients often bundle an entire Chromium browser runtime, co
 
 ## Key Features
 
-- **Account Setup & Secure Credentials**
-  - Built-in **Settings → Accounts** modal for POP3 & SMTP configuration (`POP3S`, `STLS`, `SMTPS`, `STARTTLS`, `Legacy TLS`, and opt-in self-signed TLS certificates).
+- **Account Setup, Signatures & Secure Credentials**
+  - Built-in **Settings → Accounts** modal for POP3 & SMTP configuration (`POP3S`, `STLS`, `SMTPS`, `STARTTLS`, `Legacy TLS`, and opt-in self-signed TLS certificates) with **Port ↔ TLS Auto-Switch** (`110`/`587`/`25` ↔ `STARTTLS`, `995`/`465` ↔ `Implicit TLS`).
   - Live **Test Connection** for both POP3 and SMTP.
   - Passwords stored securely in the OS credential store (**Windows Credential Manager** via `keyring`), never in SQLite.
+  - **Settings → Signatures**: Configure multiple reusable email signatures per account with a live preview, default selection, and automatic insertion on new emails and replies/forwards.
+- **Contacts / Address Book**
+  - Local SQLite address book with search, favorites, usage-frequency ranking, full CRUD, and 1-click **Import from Mail** auto-harvesting (plus automatic contact tracking when sending/syncing).
 - **Folders, Labels & Local Mail Actions**
   - System folders (`Inbox`, `Starred`, `Sent`, `Drafts`, `Archive`, `Trash`), user-defined custom folders, and color-coded multi-labels.
   - Full local organization: Mark Read/Unread, Star, Move to Folder, Assign Labels, Archive, Move to Trash, and Empty Trash.
 - **Incoming Mail Rules Engine**
   - Configure prioritized rules matching `ANY` / `ALL` conditions: multi-line **Sender / Domain lists** (`user@company.com`, `@domain.com`), **Subject keywords**, and **Has attachments**.
   - Automatic actions on sync (`Move to folder`, `Apply labels`, `Mark as read`, `Star`, `Stop processing`), plus **"Run Rules on Inbox Now"** to organize existing mail and a 1-click **"Create Filter Rule"** button from any email.
-- **Compose, Inline Reply & Two-Way Attachments**
-  - Standalone **New Message** modal (`+ Compose` / `Ctrl+N`) and docked **Inline Reply / Reply All / Forward** composer with draft auto-save.
+- **Upgraded Compose, Inline Reply & Two-Way Attachments**
+  - Standalone **New Message** modal (`+ Compose` / `Ctrl+N`) with toggleable **Cc / Bcc** fields, live **contact autocomplete**, an inline **contact picker**, a **Signature selector**, and `Ctrl+Enter` send shortcut, alongside the docked **Inline Reply / Reply All / Forward** composer with draft auto-save.
   - Outgoing emails are saved locally as `.eml` blobs in `Sent` and linked into **JWZ conversation threads** via RFC 5322 headers (`Message-ID`, `In-Reply-To`, `References`).
   - Native OS file pickers (`rfd`) for attaching files when composing and opening/saving received attachments.
 - **Rich Native Email Rendering**

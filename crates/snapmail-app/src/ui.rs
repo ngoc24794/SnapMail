@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use chrono::{DateTime, Local};
 use cpui::{
@@ -9,9 +9,9 @@ use cpui::{
     Waker,
 };
 use snapmail_core::{
-    new_id, AppCommand, AppEvent, Draft, Folder, Label, MailRule, MessageDetail, MessageFilter,
-    MessageHeader, OutgoingAttachment, OutgoingMessage, FOLDER_ARCHIVE, FOLDER_DRAFTS,
-    FOLDER_INBOX, FOLDER_SENT, FOLDER_TRASH,
+    new_id, AppCommand, AppEvent, Contact, Draft, EmailSignature, Folder, Label, MailRule,
+    MessageDetail, MessageFilter, MessageHeader, OutgoingAttachment, OutgoingMessage,
+    FOLDER_ARCHIVE, FOLDER_DRAFTS, FOLDER_INBOX, FOLDER_SENT, FOLDER_TRASH,
 };
 use snapmail_mime::{
     clean_snippet_text, RichBlock, RichParagraph, RichSpan, RichTable, RichTableCell,
@@ -21,6 +21,9 @@ use crate::compose_modal::{
     format_attachment_size, load_outgoing_attachments, load_outgoing_attachments_with_paths,
     render_compose_modal, spawn_pick_files_dialog, spawn_save_file_dialog, ComposeModalAction,
     ComposeModalState,
+};
+use crate::contacts_modal::{
+    render_contacts_modal, ContactsModalAction, ContactsModalState,
 };
 use crate::i18n::Lang;
 use crate::icons::SoftIcons;
@@ -32,7 +35,7 @@ use crate::theme::{
     LIST_PANE_WIDTH, MD, RADIUS_DEFAULT, RADIUS_FULL, RADIUS_LG, RADIUS_SM, RADIUS_XL,
     SIDEBAR_WIDTH, SM, TITLEBAR_HEIGHT, WORKSPACE_GAP, XL, XS,
 };
-use crate::threading::build_threaded_rows;
+use crate::threading::{build_threaded_rows, ThreadRow};
 use crate::worker::{
     load_startup_account_info, LoadedMessagePayload, WorkerEvent, WorkerHandle,
 };
@@ -254,7 +257,7 @@ pub struct SnapMailApp {
     last_sent_query: String,
     search_focused: bool,
     is_syncing: bool,
-    status_error: Option<String>,
+    sync_error: Option<String>,
     last_synced_count: Option<usize>,
     drafts: HashMap<String, Draft>,
     composer: Option<ComposerState>,
@@ -279,7 +282,12 @@ pub struct SnapMailApp {
     pub(crate) pending_open_settings: Option<u8>,
     pub(crate) pending_rule_for_sender: Option<String>,
     rules: Vec<MailRule>,
+    signatures: Vec<EmailSignature>,
+    contacts: Vec<Contact>,
+    cached_threaded_rows: Vec<ThreadRow>,
+    threaded_rows_dirty: bool,
     settings_modal: SettingsModalState,
+    contacts_modal: ContactsModalState,
     brand_logo: Option<Bitmap>,
     icons: SoftIcons,
     close_hovered: bool,
@@ -307,6 +315,7 @@ impl SnapMailApp {
 
         let mut compose_modal = None;
         let mut pending_open_settings = None;
+        let mut contacts_modal = ContactsModalState::new();
         match std::env::var("SNAPMAIL_OPEN_MODAL").ok().as_deref() {
             Some("compose") => {
                 let mut modal = ComposeModalState::new(account_id.clone());
@@ -321,10 +330,12 @@ impl SnapMailApp {
                 }
                 compose_modal = Some(modal);
             }
+            Some("contacts") => contacts_modal.open(),
             Some("settings-accounts") => pending_open_settings = Some(0),
             Some("settings-rules") => pending_open_settings = Some(1),
             Some("settings-folders") => pending_open_settings = Some(2),
             Some("settings-general") => pending_open_settings = Some(3),
+            Some("settings-signatures") => pending_open_settings = Some(4),
             _ => {}
         }
 
@@ -349,7 +360,7 @@ impl SnapMailApp {
             last_sent_query: String::new(),
             search_focused: false,
             is_syncing: false,
-            status_error: None,
+            sync_error: None,
             last_synced_count: None,
             drafts: HashMap::new(),
             composer: None,
@@ -374,7 +385,12 @@ impl SnapMailApp {
             pending_open_settings,
             pending_rule_for_sender: None,
             rules: Vec::new(),
+            signatures: Vec::new(),
+            contacts: Vec::new(),
+            cached_threaded_rows: Vec::new(),
+            threaded_rows_dirty: true,
             settings_modal: SettingsModalState::new(),
+            contacts_modal,
             brand_logo: load_brand_logo(),
             icons: SoftIcons::load(),
             close_hovered: false,
@@ -386,6 +402,7 @@ impl SnapMailApp {
     fn is_modal_open(&self) -> bool {
         self.compose_modal.is_some()
             || self.settings_modal.is_open
+            || self.contacts_modal.is_open
             || self.confirm_dialog.is_some()
     }
 
@@ -419,6 +436,7 @@ impl SnapMailApp {
 
     fn apply_messages_loaded(&mut self, list: Vec<MessageHeader>) {
         self.messages = list;
+        self.threaded_rows_dirty = true;
         for hdr in &self.messages {
             self.view_cache.update_header(hdr);
         }
@@ -459,8 +477,49 @@ impl SnapMailApp {
         }
     }
 
+    fn outgoing_from_address(&self) -> String {
+        match self
+            .account_display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => format!("{name} <{}>", self.account_email),
+            None => self.account_email.clone(),
+        }
+    }
+
+    fn default_reply_signature_body(&self) -> String {
+        self.signatures
+            .iter()
+            .find(|s| s.is_default && s.include_on_reply && !s.body.trim().is_empty())
+            .map(|s| format!("\n\n-- \n{}", s.body.trim()))
+            .unwrap_or_default()
+    }
+
     fn open_compose_modal(&mut self) {
-        self.compose_modal = Some(ComposeModalState::new(self.account_id.clone()));
+        let mut modal = ComposeModalState::new(self.account_id.clone());
+        if let Some(sig) = self
+            .signatures
+            .iter()
+            .find(|s| s.is_default && s.include_on_new)
+        {
+            modal.apply_signature(Some(sig));
+        }
+        self.compose_modal = Some(modal);
+    }
+
+    fn open_compose_modal_to(&mut self, to_addr: String) {
+        let mut modal = ComposeModalState::new(self.account_id.clone());
+        modal.to_addrs = to_addr;
+        if let Some(sig) = self
+            .signatures
+            .iter()
+            .find(|s| s.is_default && s.include_on_new)
+        {
+            modal.apply_signature(Some(sig));
+        }
+        self.compose_modal = Some(modal);
     }
 
     fn open_draft_in_modal(&mut self, draft: &Draft) {
@@ -503,60 +562,80 @@ impl SnapMailApp {
     }
 
     fn start_pick_files(&mut self, target: PickFilesTarget, waker: Waker) {
+        if self.pick_files_rx.is_some() {
+            return;
+        }
         self.pending_pick_target = Some(target);
         self.pick_files_rx = Some(spawn_pick_files_dialog(waker));
     }
 
     fn start_save_attachment(&mut self, message_id: String, idx: usize, filename: String, waker: Waker) {
+        if self.save_file_rx.is_some() {
+            return;
+        }
         self.pending_save_target = Some((message_id, idx));
         self.save_file_rx = Some(spawn_save_file_dialog(filename, waker));
     }
 
     fn poll_file_dialogs(&mut self) {
         if let Some(ref rx) = self.pick_files_rx {
-            if let Ok(paths) = rx.try_recv() {
-                let target = self.pending_pick_target.take();
-                self.pick_files_rx = None;
-                if !paths.is_empty() {
-                    match target {
-                        Some(PickFilesTarget::ComposeModal) => {
-                            let (loaded_with_paths, errs) =
-                                load_outgoing_attachments_with_paths(&paths);
-                            if let Some(ref mut modal) = self.compose_modal {
-                                for (att, path) in loaded_with_paths {
-                                    modal.attachments.push(att);
-                                    modal.attachment_paths.push(path);
-                                }
-                                if let Some(first_err) = errs.into_iter().next() {
-                                    modal.status = Some((true, first_err));
-                                }
-                            }
-                        }
-                        Some(PickFilesTarget::InlineComposer) => {
-                            let (loaded, errs) = load_outgoing_attachments(&paths);
-                            if let Some(ref mut comp) = self.composer {
-                                comp.attachments.extend(loaded);
-                                if let Some(first_err) = errs.into_iter().next() {
-                                    self.composer_status = Some((true, first_err));
+            match rx.try_recv() {
+                Ok(paths) => {
+                    let target = self.pending_pick_target.take();
+                    self.pick_files_rx = None;
+                    if !paths.is_empty() {
+                        match target {
+                            Some(PickFilesTarget::ComposeModal) => {
+                                let (loaded_with_paths, errs) =
+                                    load_outgoing_attachments_with_paths(&paths);
+                                if let Some(ref mut modal) = self.compose_modal {
+                                    for (att, path) in loaded_with_paths {
+                                        modal.attachments.push(att);
+                                        modal.attachment_paths.push(path);
+                                    }
+                                    if let Some(first_err) = errs.into_iter().next() {
+                                        modal.status = Some((true, first_err));
+                                    }
                                 }
                             }
+                            Some(PickFilesTarget::InlineComposer) => {
+                                let (loaded, errs) = load_outgoing_attachments(&paths);
+                                if let Some(ref mut comp) = self.composer {
+                                    comp.attachments.extend(loaded);
+                                    if let Some(first_err) = errs.into_iter().next() {
+                                        self.composer_status = Some((true, first_err));
+                                    }
+                                }
+                            }
+                            None => {}
                         }
-                        None => {}
                     }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.pending_pick_target = None;
+                    self.pick_files_rx = None;
                 }
             }
         }
 
         if let Some(ref rx) = self.save_file_rx {
-            if let Ok(maybe_path) = rx.try_recv() {
-                let target = self.pending_save_target.take();
-                self.save_file_rx = None;
-                if let (Some(dest_path), Some((message_id, attachment_index))) = (maybe_path, target) {
-                    self.send_cmd(AppCommand::SaveAttachment {
-                        message_id,
-                        attachment_index,
-                        dest_path,
-                    });
+            match rx.try_recv() {
+                Ok(maybe_path) => {
+                    let target = self.pending_save_target.take();
+                    self.save_file_rx = None;
+                    if let (Some(dest_path), Some((message_id, attachment_index))) = (maybe_path, target) {
+                        self.send_cmd(AppCommand::SaveAttachment {
+                            message_id,
+                            attachment_index,
+                            dest_path,
+                        });
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.pending_save_target = None;
+                    self.save_file_rx = None;
                 }
             }
         }
@@ -691,6 +770,7 @@ impl SnapMailApp {
             ),
         };
 
+        let reply_sig_body = self.default_reply_signature_body();
         self.composer = Some(ComposerState {
             draft_id: None,
             account_id: detail.header.account_id.clone(),
@@ -702,7 +782,7 @@ impl SnapMailApp {
             show_cc: false,
             show_bcc: false,
             subject,
-            body: String::new(),
+            body: reply_sig_body,
             attachments: Vec::new(),
             show_quoted: false,
             original_sender: detail.header.from_addr.clone(),
@@ -770,7 +850,7 @@ impl SnapMailApp {
             (parent_msg_id, refs)
         };
         let message = OutgoingMessage {
-            from: self.account_email.clone(),
+            from: self.outgoing_from_address(),
             to,
             cc,
             bcc,
@@ -805,6 +885,9 @@ impl SnapMailApp {
         if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
             was_unread = !m.is_read;
             m.is_read = true;
+        }
+        if was_unread {
+            self.threaded_rows_dirty = true;
         }
         self.selected_id = Some(msg_id.clone());
 
@@ -848,16 +931,22 @@ impl SnapMailApp {
                 WorkerEvent::App(ev) => match ev {
                     AppEvent::SyncStarted => {
                         self.is_syncing = true;
-                        self.status_error = None;
+                        self.sync_error = None;
                     }
                     AppEvent::NewMessage(header) => {
-                        if !self.messages.iter().any(|m| m.id == header.id) {
+                        let matches_active_nav = match &self.active_nav {
+                            NavTarget::Folder(f) => f == &header.folder,
+                            NavTarget::Starred => header.is_starred,
+                            NavTarget::Label(lid) => header.label_ids.contains(lid),
+                        };
+                        if matches_active_nav && !self.messages.iter().any(|m| m.id == header.id) {
                             self.messages.insert(0, header);
+                            self.threaded_rows_dirty = true;
                         }
                     }
                     AppEvent::SyncFinished(count) => {
                         self.is_syncing = false;
-                        self.status_error = None;
+                        self.sync_error = None;
                         self.last_synced_count = Some(count);
                     }
                     AppEvent::MessagesLoaded(list) => {
@@ -895,9 +984,9 @@ impl SnapMailApp {
                         if !settings.email.is_empty() {
                             self.account_email = settings.email.clone();
                         }
-                        if !settings.display_name.trim().is_empty() {
-                            self.account_display_name = Some(settings.display_name.clone());
-                        }
+                        let trimmed = settings.display_name.trim();
+                        self.account_display_name =
+                            (!trimmed.is_empty()).then(|| trimmed.to_string());
                         self.settings_modal.on_account_settings_loaded(settings);
                     }
                     AppEvent::AccountSettingsSaved(settings) => {
@@ -907,9 +996,9 @@ impl SnapMailApp {
                         if !settings.email.is_empty() {
                             self.account_email = settings.email.clone();
                         }
-                        if !settings.display_name.trim().is_empty() {
-                            self.account_display_name = Some(settings.display_name.clone());
-                        }
+                        let trimmed = settings.display_name.trim();
+                        self.account_display_name =
+                            (!trimmed.is_empty()).then(|| trimmed.to_string());
                         self.settings_modal.on_account_settings_saved(settings);
                     }
                     AppEvent::ConnectionTestFinished(res) => {
@@ -1001,9 +1090,6 @@ impl SnapMailApp {
                     } => {
                         self.settings_modal
                             .on_rules_run_finished(&folder, modified_count);
-                        self.send_cmd(AppCommand::LoadMessages);
-                        self.send_cmd(AppCommand::LoadFolders);
-                        self.send_cmd(AppCommand::LoadLabels);
                         let msg = match self.lang {
                             Lang::En => format!("Rules applied to {modified_count} messages"),
                             Lang::Vi => format!("Đã áp dụng quy tắc cho {modified_count} thư"),
@@ -1056,32 +1142,62 @@ impl SnapMailApp {
                             .filter(|s| !s.trim().is_empty())
                             .cloned();
                     }
-                    AppEvent::Error(msg) => {
+                    AppEvent::SyncError(msg) => {
                         self.is_syncing = false;
+                        self.sync_error = Some(msg.clone());
+                        self.pending_toasts.push(msg);
+                    }
+                    AppEvent::Error(msg) => {
                         self.is_sending = false;
-                        self.status_error = Some(msg.clone());
                         self.composer_status = Some((true, msg.clone()));
                         if self.settings_modal.is_open {
                             self.settings_modal.on_error(&msg);
                         }
+                        if self.contacts_modal.is_open {
+                            self.contacts_modal.on_error(&msg);
+                        }
                         if let Some(ref mut modal) = self.compose_modal {
-                            modal.status = Some((true, msg));
+                            modal.status = Some((true, msg.clone()));
+                        }
+                        if !self.is_modal_open() {
+                            self.pending_toasts.push(msg);
                         }
                     }
-                    AppEvent::RuleSaved(_)
-                    | AppEvent::SignaturesLoaded(_)
-                    | AppEvent::SignatureSaved(_)
-                    | AppEvent::ContactsLoaded(_)
-                    | AppEvent::ContactSaved(_)
-                    | AppEvent::ContactsHarvested(_)
-                    | AppEvent::SyncError(_) => {}
+                    AppEvent::RuleSaved(rule) => {
+                        self.settings_modal.on_rule_saved(&rule);
+                    }
+                    AppEvent::SignaturesLoaded(sigs) => {
+                        self.signatures = sigs;
+                        self.settings_modal.on_signatures_loaded(&self.signatures);
+                    }
+                    AppEvent::SignatureSaved(sig) => {
+                        self.settings_modal.on_signature_saved(&sig, self.lang);
+                    }
+                    AppEvent::ContactsLoaded(contacts) => {
+                        self.contacts = contacts;
+                        self.contacts_modal.on_contacts_loaded(&self.contacts);
+                    }
+                    AppEvent::ContactSaved(contact) => {
+                        self.contacts_modal.on_contact_saved(&contact, self.lang);
+                    }
+                    AppEvent::ContactsHarvested(count) => {
+                        self.contacts_modal.on_contacts_harvested(count, self.lang);
+                        let msg = match self.lang {
+                            Lang::En => format!("Imported {count} contacts from mail"),
+                            Lang::Vi => format!("Đã nhập {count} liên hệ từ hộp thư"),
+                        };
+                        self.pending_toasts.push(msg);
+                    }
                 },
                 WorkerEvent::MessageLoaded(payload) => {
                     let msg_id = payload.detail.header.id.clone();
                     let is_active =
                         self.selected_id.is_none() || self.selected_id.as_deref() == Some(&msg_id);
                     if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
-                        m.is_read = payload.detail.header.is_read;
+                        if m.is_read != payload.detail.header.is_read {
+                            m.is_read = payload.detail.header.is_read;
+                            self.threaded_rows_dirty = true;
+                        }
                     }
                     let view = build_cached_view(payload);
                     self.view_cache.insert(msg_id.clone(), Rc::clone(&view));
@@ -1198,7 +1314,7 @@ impl SnapMailApp {
                 Lang::Vi => "Đang đồng bộ POP3S...".to_string(),
             };
         }
-        if let Some(ref err) = self.status_error {
+        if let Some(ref err) = self.sync_error {
             return err.clone();
         }
         let n = self.messages.len();
@@ -1362,7 +1478,7 @@ impl SnapMailApp {
             // Right cluster: Sync Pill + Language Pill + Theme Toggle Pill
             ui.row().items_center().gap(SM).children(|ui| {
                 // Sync Pill
-                let dot_color = if self.status_error.is_some() {
+                let dot_color = if self.sync_error.is_some() {
                     t.error
                 } else if self.is_syncing {
                     t.primary
@@ -1374,7 +1490,7 @@ impl SnapMailApp {
                         Lang::En => "Syncing...".to_string(),
                         Lang::Vi => "Đang đồng bộ...".to_string(),
                     }
-                } else if self.status_error.is_some() {
+                } else if self.sync_error.is_some() {
                     match self.lang {
                         Lang::En => "Sync error".to_string(),
                         Lang::Vi => "Lỗi đồng bộ".to_string(),
@@ -1626,6 +1742,7 @@ impl SnapMailApp {
         let mut open_compose = false;
         let mut create_folder_name: Option<String> = None;
         let mut create_label_req: Option<(String, String)> = None;
+        let mut open_contacts = false;
         let mut open_settings = false;
 
         ui.container(
@@ -2066,6 +2183,35 @@ impl SnapMailApp {
                     });
                 });
 
+                // Contacts row
+                let contacts_label = match self.lang {
+                    Lang::En => "Contacts",
+                    Lang::Vi => "Danh bạ",
+                };
+                let ((), contacts_resp) = ui
+                    .container(
+                        Style::row()
+                            .w_fill()
+                            .h(36.0)
+                            .px(10.0)
+                            .rounded(RADIUS_LG)
+                            .items_center()
+                            .gap(10.0),
+                    )
+                    .hover(|s| s.bg(t.nav_hover_bg))
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::Users)
+                            .size(16)
+                            .text_color(t.on_surface_muted);
+                        ui.text(contacts_label)
+                            .text_size(13.0)
+                            .font_medium()
+                            .text_color(t.on_surface_muted);
+                    });
+                if contacts_resp.clicked() {
+                    open_contacts = true;
+                }
+
                 // Settings row with Soft 3D gear icon
                 let settings_label = match self.lang {
                     Lang::En => "Settings",
@@ -2111,6 +2257,10 @@ impl SnapMailApp {
         }
         if let Some(target) = next_nav {
             self.select_nav(target);
+        }
+        if open_contacts {
+            self.contacts_modal.open();
+            self.send_cmd(AppCommand::LoadContacts { query: None });
         }
         if open_settings {
             self.pending_open_settings = Some(0);
@@ -2383,18 +2533,21 @@ impl SnapMailApp {
                                     .text_color(t.on_surface_muted);
                             });
                     } else {
-                        let threaded_rows = build_threaded_rows(
-                            &self.messages,
-                            &visible_indices,
-                            &self.collapsed_threads,
-                        );
+                        if self.threaded_rows_dirty {
+                            self.cached_threaded_rows = build_threaded_rows(
+                                &self.messages,
+                                &visible_indices,
+                                &self.collapsed_threads,
+                            );
+                            self.threaded_rows_dirty = false;
+                        }
 
                         if !self.is_modal_open()
                             && self.composer.is_none()
                             && !self.search_focused
                             && !self.show_new_folder_input
                             && !self.show_new_label_input
-                            && !threaded_rows.is_empty()
+                            && !self.cached_threaded_rows.is_empty()
                         {
                             let step = if ui.key_pressed(Key::Down) {
                                 Some(1isize)
@@ -2408,16 +2561,18 @@ impl SnapMailApp {
                                     .selected_id
                                     .as_deref()
                                     .and_then(|sel| {
-                                        threaded_rows
+                                        self.cached_threaded_rows
                                             .iter()
                                             .position(|r| self.messages[r.msg_index].id == sel)
                                     })
                                     .unwrap_or(0);
                                 let next_pos = (cur_pos as isize + delta)
-                                    .clamp(0, (threaded_rows.len() - 1) as isize)
+                                    .clamp(0, (self.cached_threaded_rows.len() - 1) as isize)
                                     as usize;
-                                let next_id =
-                                    self.messages[threaded_rows[next_pos].msg_index].id.clone();
+                                let next_id = self.messages
+                                    [self.cached_threaded_rows[next_pos].msg_index]
+                                    .id
+                                    .clone();
                                 if self.selected_id.as_deref() != Some(next_id.as_str()) {
                                     self.select_message_by_id(next_id);
                                     ui.request_repaint();
@@ -2434,7 +2589,7 @@ impl SnapMailApp {
                             .children(|ui| {
                                 ui.container(Style::column().w_fill().gap(8.0).pr(4.0))
                                     .children(|ui| {
-                                        for row in &threaded_rows {
+                                        for row in &self.cached_threaded_rows {
                                             let msg = &self.messages[row.msg_index];
                                             let is_selected =
                                                 self.selected_id.as_deref() == Some(&msg.id);
@@ -2705,10 +2860,12 @@ impl SnapMailApp {
                                                                                 ui.icon(IconName::Paperclip)
                                                                                     .size(11)
                                                                                     .text_color(t.on_surface_muted);
-                                                                                ui.text("1")
-                                                                                    .text_size(11.0)
-                                                                                    .mono()
-                                                                                    .text_color(t.on_surface_muted);
+                                                                                if msg.attachment_count > 1 {
+                                                                                    ui.text(msg.attachment_count.to_string())
+                                                                                        .text_size(11.0)
+                                                                                        .mono()
+                                                                                        .text_color(t.on_surface_muted);
+                                                                                }
                                                                             });
                                                                         }
                                                                     });
@@ -2733,6 +2890,7 @@ impl SnapMailApp {
                             if !self.collapsed_threads.remove(&root_id) {
                                 self.collapsed_threads.insert(root_id);
                             }
+                            self.threaded_rows_dirty = true;
                             ui.request_repaint();
                         } else if let Some(msg_id) = newly_selected {
                             self.select_message_by_id(msg_id);
@@ -2744,6 +2902,7 @@ impl SnapMailApp {
 
         if let Some(pill) = next_pill {
             self.list_pill = pill;
+            self.threaded_rows_dirty = true;
             self.dispatch_current_filter();
         }
         if do_empty_trash {
@@ -3657,6 +3816,7 @@ impl SnapMailApp {
                 m.is_read = is_read;
                 self.view_cache.update_header(m);
             }
+            self.threaded_rows_dirty = true;
             if self.selected_id.as_deref() == Some(message_id.as_str()) {
                 if let Some(cached) = self.view_cache.get(&message_id) {
                     self.selected_view = Some(cached);
@@ -4091,8 +4251,8 @@ impl SnapMailApp {
             self.lang,
             self.account_display_name.as_deref().unwrap_or(""),
             &self.account_email,
-            &[],
-            &[],
+            &self.contacts,
+            &self.signatures,
             &mut modal,
             self.is_sending,
         );
@@ -4168,7 +4328,7 @@ impl SnapMailApp {
                     return;
                 }
                 let message = OutgoingMessage {
-                    from: self.account_email.clone(),
+                    from: self.outgoing_from_address(),
                     to,
                     cc: split_addrs(&modal.cc_addrs),
                     bcc: split_addrs(&modal.bcc_addrs),
@@ -4414,11 +4574,13 @@ impl App for SnapMailApp {
                 0 => SettingsTab::Accounts,
                 1 => SettingsTab::MailRules,
                 2 => SettingsTab::FoldersLabels,
-                _ => SettingsTab::General,
+                3 => SettingsTab::General,
+                _ => SettingsTab::Signatures,
             };
             self.settings_modal.open(tab);
             self.send_cmd(AppCommand::LoadAccountSettings);
             self.send_cmd(AppCommand::LoadRules);
+            self.send_cmd(AppCommand::LoadSignatures);
         }
 
         if let Some(ref worker) = self.worker {
@@ -4431,7 +4593,7 @@ impl App for SnapMailApp {
                     folders: &self.folders,
                     labels: &self.labels,
                     rules: &self.rules,
-                    signatures: &[],
+                    signatures: &self.signatures,
                     worker,
                     data_dir_display: self.data_dir_display.as_deref(),
                 },
@@ -4459,6 +4621,33 @@ impl App for SnapMailApp {
         }
         if let Some(is_vi) = self.settings_modal.pending_lang_is_vi.take() {
             self.lang = if is_vi { Lang::Vi } else { Lang::En };
+        }
+
+        let contacts_action = render_contacts_modal(
+            ui,
+            self.theme,
+            self.lang,
+            &self.contacts,
+            &mut self.contacts_modal,
+        );
+        match contacts_action {
+            ContactsModalAction::None => {}
+            ContactsModalAction::SaveContact(c) => {
+                self.send_cmd(AppCommand::SaveContact(c));
+            }
+            ContactsModalAction::DeleteContact(id) => {
+                self.send_cmd(AppCommand::DeleteContact(id));
+            }
+            ContactsModalAction::HarvestContacts => {
+                self.send_cmd(AppCommand::HarvestContactsFromMessages);
+            }
+            ContactsModalAction::ComposeTo(addr) => {
+                self.contacts_modal.close();
+                self.open_compose_modal_to(addr);
+            }
+            ContactsModalAction::Close => {
+                self.contacts_modal.close();
+            }
         }
 
         self.render_confirm_dialog(ui);
