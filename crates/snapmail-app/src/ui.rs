@@ -1220,6 +1220,7 @@ impl SnapMailApp {
                     AppEvent::RuleSaved(rule) => {
                         self.settings_modal.on_rule_saved(&rule);
                     }
+                    AppEvent::RuleMatchesPreview { .. } => {}
                     AppEvent::SignaturesLoaded(sigs) => {
                         self.signatures = sigs;
                         self.settings_modal.on_signatures_loaded(&self.signatures);
