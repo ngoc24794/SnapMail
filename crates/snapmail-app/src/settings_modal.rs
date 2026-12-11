@@ -646,7 +646,7 @@ fn render_left_nav(ui: &mut Ui, state: &mut SettingsModalState, ctx: &SettingsRe
                 .justify_between()
                 .px(XS)
                 .children(|ui| {
-                    ui.text("SnapMail v0.1.0")
+                    ui.text(concat!("SnapMail v", env!("CARGO_PKG_VERSION")))
                         .text_size(MONO_SM)
                         .text_color(t.on_surface_muted);
                     ui.container(

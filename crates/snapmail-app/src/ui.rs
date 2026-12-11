@@ -1246,7 +1246,7 @@ impl SnapMailApp {
                             .items_center(),
                     )
                     .children(|ui| {
-                        ui.text("v0.1.0")
+                        ui.text(concat!("v", env!("CARGO_PKG_VERSION")))
                             .text_size(10.5)
                             .mono()
                             .text_color(t.on_surface_muted);
