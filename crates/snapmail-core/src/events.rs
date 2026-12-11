@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AccountSettings, ConnectionTestResult, Draft, Folder, Label, MailRule, MessageDetail,
-    MessageFilter, MessageHeader, OutgoingMessage,
+    AccountSettings, ConnectionTestResult, Contact, Draft, EmailSignature, Folder, Label, MailRule,
+    MessageDetail, MessageFilter, MessageHeader, OutgoingMessage,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,7 +72,21 @@ pub enum AppCommand {
     LoadRules,
     SaveRule(MailRule),
     DeleteRule(String),
+    ReorderRules(Vec<String>),
     RunRulesOnFolder(String),
+    PreviewRuleMatches(MailRule),
+    RunSingleRule {
+        rule_id: String,
+    },
+    LoadSignatures,
+    SaveSignature(EmailSignature),
+    DeleteSignature(String),
+    LoadContacts {
+        query: Option<String>,
+    },
+    SaveContact(Contact),
+    DeleteContact(String),
+    HarvestContactsFromMessages,
     SaveAttachment {
         message_id: String,
         attachment_index: usize,
@@ -108,10 +122,20 @@ pub enum AppEvent {
     TrashEmptied(usize),
     MessageDeleted(String),
     RulesLoaded(Vec<MailRule>),
+    RuleSaved(MailRule),
     RulesRunFinished {
         folder: String,
         modified_count: usize,
     },
+    RuleMatchesPreview {
+        total_count: usize,
+        samples: Vec<MessageHeader>,
+    },
+    SignaturesLoaded(Vec<EmailSignature>),
+    SignatureSaved(EmailSignature),
+    ContactsLoaded(Vec<Contact>),
+    ContactSaved(Contact),
+    ContactsHarvested(usize),
     AttachmentSaved {
         filename: String,
         path: String,
@@ -121,5 +145,6 @@ pub enum AppEvent {
         path: String,
     },
     AppSettingsLoaded(HashMap<String, String>),
+    SyncError(String),
     Error(String),
 }

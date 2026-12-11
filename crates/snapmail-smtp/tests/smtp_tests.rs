@@ -132,6 +132,7 @@ fn mime_builder_encodes_vietnamese_subject_and_omits_bcc() {
         in_reply_to: Some("<orig@example.com>".to_string()),
         references: Some("<orig@example.com>".to_string()),
         attachments: vec![],
+        ..Default::default()
     };
 
     let raw = build_rfc5322_message(&msg);
@@ -163,13 +164,14 @@ fn mime_builder_supports_multipart_attachments() {
             content_type: "text/plain".to_string(),
             bytes: b"hello attachment".to_vec(),
         }],
+        ..Default::default()
     };
 
     let raw = build_rfc5322_message(&msg);
     let text = String::from_utf8(raw).expect("valid utf8");
     assert!(text.contains("multipart/mixed; boundary=\""));
-    assert!(text.contains("Content-Type: text/plain; name=\"=?UTF-8?B?"));
-    assert!(text.contains("Content-Disposition: attachment; filename=\"=?UTF-8?B?"));
+    assert!(text.contains("Content-Type: text/plain; name=\"b_o-c_o.txt\""));
+    assert!(text.contains("Content-Disposition: attachment; filename=\"b_o-c_o.txt\"; filename*=UTF-8''b%C3%A1o-c%C3%A1o.txt"));
 }
 
 #[test]
@@ -245,6 +247,7 @@ async fn implicit_tls_loopback_sends_message_and_bcc_envelope() {
         in_reply_to: None,
         references: None,
         attachments: vec![],
+        ..Default::default()
     };
 
     client.send_message(&msg).await.expect("send implicit tls");
@@ -308,6 +311,7 @@ async fn starttls_loopback_upgrades_and_supports_auth_login() {
         in_reply_to: None,
         references: None,
         attachments: vec![],
+        ..Default::default()
     };
 
     client.send_message(&msg).await.expect("send starttls");
@@ -364,6 +368,7 @@ async fn starttls_refuses_when_server_rejects_and_never_sends_auth_in_plaintext(
         in_reply_to: None,
         references: None,
         attachments: vec![],
+        ..Default::default()
     };
 
     let err = client.send_message(&msg).await.expect_err("must reject");
@@ -403,6 +408,7 @@ async fn smtp_send_message_returning_raw_returns_msg_id_and_eml() {
         in_reply_to: Some("<parent@example.com>".to_string()),
         references: Some("<root@example.com> <parent@example.com>".to_string()),
         attachments: vec![],
+        ..Default::default()
     };
 
     let (msg_id, raw_eml) = client

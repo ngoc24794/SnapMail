@@ -91,6 +91,20 @@ fn strip_leading_bracket_tag(s: &str) -> Option<&str> {
     (!rest.is_empty()).then_some(rest)
 }
 
+fn has_reply_or_forward_prefix(subject: &str) -> bool {
+    let mut s = subject.trim();
+    loop {
+        if strip_reply_prefix(s).is_some() {
+            return true;
+        }
+        if let Some(rest) = strip_leading_bracket_tag(s) {
+            s = rest;
+            continue;
+        }
+        return false;
+    }
+}
+
 pub fn normalize_thread_subject(subject: &str) -> String {
     let mut s = subject.trim();
     loop {
@@ -199,9 +213,17 @@ pub fn build_threaded_rows(
         if parent.is_none() {
             let norm_subj = normalize_thread_subject(&msg.subject);
             if !norm_subj.is_empty() && norm_subj != "(no subject)" {
-                if let Some(&(_, earliest_pos)) = subj_earliest.get(&norm_subj) {
+                if let Some(&(earliest_ts, earliest_pos)) = subj_earliest.get(&norm_subj) {
                     if earliest_pos != pos {
-                        parent = Some(earliest_pos);
+                        const SUBJECT_THREAD_WINDOW_SECS: i64 = 14 * 24 * 3600;
+                        let earliest_msg = &messages[visible_indices[earliest_pos]];
+                        let within_window =
+                            (msg.date_ts - earliest_ts).abs() <= SUBJECT_THREAD_WINDOW_SECS;
+                        let has_prefix = has_reply_or_forward_prefix(&msg.subject)
+                            || has_reply_or_forward_prefix(&earliest_msg.subject);
+                        if has_prefix || within_window {
+                            parent = Some(earliest_pos);
+                        }
                     }
                 }
             }
@@ -277,8 +299,12 @@ fn subtree_max_date(
     messages: &[MessageHeader],
 ) -> i64 {
     let mut max_ts = messages[visible_indices[pos]].date_ts;
-    for &c in &children[pos] {
-        max_ts = max_ts.max(subtree_max_date(c, children, visible_indices, messages));
+    let mut stack = vec![pos];
+    while let Some(cur) = stack.pop() {
+        max_ts = max_ts.max(messages[visible_indices[cur]].date_ts);
+        for &c in &children[cur] {
+            stack.push(c);
+        }
     }
     max_ts
 }
@@ -291,14 +317,15 @@ fn subtree_stats(
 ) -> (usize, bool) {
     let mut count = 0;
     let mut unread = false;
-    for &c in &children[pos] {
+    let mut stack: Vec<usize> = children[pos].iter().copied().collect();
+    while let Some(cur) = stack.pop() {
         count += 1;
-        if !messages[visible_indices[c]].is_read {
+        if !messages[visible_indices[cur]].is_read {
             unread = true;
         }
-        let (sub_count, sub_unread) = subtree_stats(c, children, visible_indices, messages);
-        count += sub_count;
-        unread |= sub_unread;
+        for &c in &children[cur] {
+            stack.push(c);
+        }
     }
     (count, unread)
 }
@@ -310,21 +337,19 @@ fn push_dfs(
     visible_indices: &[usize],
     out: &mut Vec<ThreadRow>,
 ) {
-    out.push(ThreadRow {
-        msg_index: visible_indices[pos],
-        depth,
-        is_thread_root: false,
-        child_count: 0,
-        has_unread_descendant: false,
-    });
-    for &c in &children[pos] {
-        push_dfs(
-            c,
-            depth.saturating_add(1),
-            children,
-            visible_indices,
-            out,
-        );
+    let mut stack = vec![(pos, depth)];
+    while let Some((cur, cur_depth)) = stack.pop() {
+        out.push(ThreadRow {
+            msg_index: visible_indices[cur],
+            depth: cur_depth,
+            is_thread_root: false,
+            child_count: 0,
+            has_unread_descendant: false,
+        });
+        let next_depth = cur_depth.saturating_add(1);
+        for &c in children[cur].iter().rev() {
+            stack.push((c, next_depth));
+        }
     }
 }
 
@@ -353,6 +378,7 @@ mod tests {
             snippet: String::new(),
             is_read,
             has_attachments: false,
+            attachment_count: 0,
             message_id_header: msg_id.map(ToString::to_string),
             in_reply_to: in_reply_to.map(ToString::to_string),
             references_header: refs.map(ToString::to_string),
@@ -500,5 +526,73 @@ mod tests {
             "kế hoạch"
         );
         assert_eq!(normalize_thread_subject("[OnlyTag]"), "[onlytag]");
+    }
+
+    #[test]
+    fn iterative_dfs_handles_deep_chain_without_stack_overflow() {
+        let count = 500usize;
+        let mut msgs = Vec::with_capacity(count);
+        for i in 0..count {
+            let id = format!("m{i}");
+            let mid = format!("mid-{i}");
+            let parent = (i > 0).then(|| format!("mid-{}", i - 1));
+            msgs.push(mk_msg(
+                &id,
+                "Deep thread",
+                1000 + i as i64,
+                i != count - 1,
+                Some(&mid),
+                parent.as_deref(),
+                None,
+            ));
+        }
+        let indices: Vec<usize> = (0..count).collect();
+        let rows = build_threaded_rows(&msgs, &indices, &HashSet::new());
+        assert_eq!(rows.len(), count);
+        assert_eq!(rows[0].msg_index, 0);
+        assert!(rows[0].is_thread_root);
+        assert_eq!(rows[0].child_count, count - 1);
+        assert!(rows[0].has_unread_descendant);
+        assert_eq!(rows[1].depth, 1);
+        assert_eq!(rows[255].depth, 255);
+        assert_eq!(rows[256].depth, 255);
+    }
+
+    #[test]
+    fn unrelated_identical_subject_months_apart_without_prefix_stays_separate() {
+        let day = 24 * 3600;
+        let msgs = vec![
+            mk_msg("m1", "Monthly Invoice", 1000, true, None, None, None),
+            mk_msg(
+                "m2",
+                "Monthly Invoice",
+                1000 + 30 * day,
+                true,
+                None,
+                None,
+                None,
+            ),
+            mk_msg(
+                "m3",
+                "Re: Monthly Invoice",
+                1000 + 60 * day,
+                true,
+                None,
+                None,
+                None,
+            ),
+        ];
+        let rows = build_threaded_rows(&msgs, &[0, 1, 2], &HashSet::new());
+        assert_eq!(rows.len(), 3);
+        let root_count = rows.iter().filter(|r| r.is_thread_root).count();
+        assert_eq!(root_count, 2);
+        // m3 ("Re: Monthly Invoice") threads under m1; m2 stays separate
+        assert_eq!(rows[0].msg_index, 0);
+        assert_eq!(rows[0].child_count, 1);
+        assert_eq!(rows[1].msg_index, 2);
+        assert_eq!(rows[1].depth, 1);
+        assert_eq!(rows[2].msg_index, 1);
+        assert!(rows[2].is_thread_root);
+        assert_eq!(rows[2].child_count, 0);
     }
 }

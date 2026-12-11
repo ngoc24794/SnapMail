@@ -211,7 +211,14 @@ impl SmtpClient {
 
     async fn connect_tls(&self) -> Result<SmtpStream, MailError> {
         match self.config.tls_backend {
-            SmtpTlsBackend::Rustls => self.connect_rustls().await,
+            SmtpTlsBackend::Rustls => {
+                if self.config.accept_invalid_certs {
+                    return Err(MailError::Tls(
+                        "accept_invalid_certs is not supported with rustls backend; use native/auto".into(),
+                    ));
+                }
+                self.connect_rustls().await
+            }
             SmtpTlsBackend::NativeTls => {
                 #[cfg(feature = "legacy-tls")]
                 {
@@ -613,5 +620,15 @@ mod tests {
         assert!(validate_no_crlf("MAIL FROM", "a@b.com\r\nRCPT TO:<evil@b.com>").is_err());
         assert!(validate_no_crlf("RCPT TO", "a@b.com\nDATA").is_err());
         assert!(validate_no_crlf("MAIL FROM", "a@b.com").is_ok());
+    }
+
+    #[tokio::test]
+    async fn rustls_rejects_accept_invalid_certs_explicitly() {
+        let mut cfg = SmtpConfig::new("localhost", "user", "pass");
+        cfg.tls_backend = SmtpTlsBackend::Rustls;
+        cfg.accept_invalid_certs = true;
+        let client = SmtpClient::new(cfg);
+        let err = client.connect_tls().await.err().expect("must reject insecure rustls");
+        assert!(matches!(err, MailError::Tls(msg) if msg.contains("rustls")));
     }
 }

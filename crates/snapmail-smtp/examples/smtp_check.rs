@@ -65,6 +65,7 @@ async fn main() {
         in_reply_to: None,
         references: None,
         attachments: vec![],
+        ..Default::default()
     };
 
     match client.send_message(&msg).await {

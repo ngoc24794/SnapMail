@@ -268,7 +268,14 @@ impl IncomingProvider for Pop3Client {
 
     async fn connect(&mut self) -> Result<(), MailError> {
         match self.config.tls_backend {
-            Pop3TlsBackend::Rustls => self.connect_rustls().await,
+            Pop3TlsBackend::Rustls => {
+                if self.config.accept_invalid_certs {
+                    return Err(MailError::Tls(
+                        "accept_invalid_certs is not supported with rustls backend; use native/auto".into(),
+                    ));
+                }
+                self.connect_rustls().await
+            }
             Pop3TlsBackend::NativeTls => {
                 #[cfg(feature = "legacy-tls")]
                 {
@@ -376,5 +383,15 @@ mod tests {
         });
         let err2 = client2.connect_stream(client_stream2).await.expect_err("must reject PASS CRLF");
         assert!(matches!(err2, MailError::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn rustls_rejects_accept_invalid_certs_explicitly() {
+        let mut cfg = Pop3Config::new("localhost", "user", "pass");
+        cfg.tls_backend = Pop3TlsBackend::Rustls;
+        cfg.accept_invalid_certs = true;
+        let mut client = Pop3Client::new(cfg);
+        let err = client.connect().await.expect_err("must reject insecure rustls");
+        assert!(matches!(err, MailError::Tls(msg) if msg.contains("rustls")));
     }
 }
