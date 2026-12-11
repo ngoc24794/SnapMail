@@ -1062,77 +1062,39 @@ impl SnapMailApp {
                 .gap(MD),
         )
         .children(|ui| {
-            // Left cluster: macOS traffic lights (interactive, outside drag_window) + Brand
-            ui.row().items_center().gap(MD).children(|ui| {
-                ui.row().items_center().gap(SM).children(|ui| {
-                    let ((), red_resp) = ui
-                        .container(Style::row().size(12.0, 12.0).rounded(RADIUS_FULL).bg(t.traffic_red))
-                        .hover(|s| s.bg(t.traffic_red.alpha(0.82)))
-                        .children_with_response(|_| {});
-                    if red_resp.clicked() {
-                        ui.request_close();
+            // Left cluster: Brand (draggable)
+            let ((), brand_drag) = ui
+                .container(Style::row().h(TITLEBAR_HEIGHT).items_center().gap(SM))
+                .drag_window()
+                .children_with_response(|ui| {
+                    if let Some(ref logo) = self.brand_logo {
+                        ui.image(logo).size(24.0, 24.0).alt("SnapMail");
+                    } else {
+                        ui.icon(IconName::Mail).size(18).text_color(t.primary);
                     }
-
-                    let ((), yellow_resp) = ui
-                        .container(
-                            Style::row()
-                                .size(12.0, 12.0)
-                                .rounded(RADIUS_FULL)
-                                .bg(t.traffic_yellow),
-                        )
-                        .hover(|s| s.bg(t.traffic_yellow.alpha(0.82)))
-                        .children_with_response(|_| {});
-                    if yellow_resp.clicked() {
-                        ui.minimize_window();
-                    }
-
-                    let ((), green_resp) = ui
-                        .container(
-                            Style::row()
-                                .size(12.0, 12.0)
-                                .rounded(RADIUS_FULL)
-                                .bg(t.traffic_green),
-                        )
-                        .hover(|s| s.bg(t.traffic_green.alpha(0.82)))
-                        .children_with_response(|_| {});
-                    if green_resp.clicked() {
-                        ui.set_window_maximized(!ui.window_maximized());
-                    }
-                });
-
-                let ((), brand_drag) = ui
-                    .container(Style::row().h(TITLEBAR_HEIGHT).items_center().gap(SM))
-                    .drag_window()
-                    .children_with_response(|ui| {
-                        if let Some(ref logo) = self.brand_logo {
-                            ui.image(logo).size(24.0, 24.0).alt("SnapMail");
-                        } else {
-                            ui.icon(IconName::Mail).size(18).text_color(t.primary);
-                        }
-                        ui.text("SnapMail")
-                            .text_size(14.0)
-                            .font_semibold()
-                            .text_color(t.on_surface);
-                        ui.container(
-                            Style::row()
-                                .bg(t.glass_pill)
-                                .border(1.0, t.glass_border_subtle)
-                                .rounded(RADIUS_DEFAULT)
-                                .px(7.0)
-                                .py(2.0)
-                                .items_center(),
-                        )
-                        .children(|ui| {
-                            ui.text("v0.1.0")
-                                .text_size(10.5)
-                                .mono()
-                                .text_color(t.on_surface_muted);
-                        });
+                    ui.text("SnapMail")
+                        .text_size(14.0)
+                        .font_semibold()
+                        .text_color(t.on_surface);
+                    ui.container(
+                        Style::row()
+                            .bg(t.glass_pill)
+                            .border(1.0, t.glass_border_subtle)
+                            .rounded(RADIUS_DEFAULT)
+                            .px(7.0)
+                            .py(2.0)
+                            .items_center(),
+                    )
+                    .children(|ui| {
+                        ui.text("v0.1.0")
+                            .text_size(10.5)
+                            .mono()
+                            .text_color(t.on_surface_muted);
                     });
-                if brand_drag.double_clicked() {
-                    ui.set_window_maximized(!ui.window_maximized());
-                }
-            });
+                });
+            if brand_drag.double_clicked() {
+                ui.set_window_maximized(!ui.window_maximized());
+            }
 
             // Draggable spacer (left of search)
             let ((), drag_left) = ui
@@ -1373,6 +1335,75 @@ impl SnapMailApp {
                     };
                     ui.set_theme(self.theme.to_cpui_theme());
                 }
+
+                // Hairline divider before Windows 11-style caption controls
+                ui.container(Style::column().w(1.0).h(16.0).bg(t.glass_border_subtle));
+
+                // Windows-style Window Controls (Minimize, Maximize/Restore, Close)
+                ui.row().items_center().gap(2.0).children(|ui| {
+                    let ((), min_resp) = ui
+                        .container(
+                            Style::row()
+                                .w(36.0)
+                                .h(30.0)
+                                .rounded(8.0)
+                                .items_center()
+                                .justify_center(),
+                        )
+                        .hover(|s| s.bg(t.nav_hover_bg))
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::Minus)
+                                .size(14)
+                                .text_color(t.on_surface_muted);
+                        });
+                    if min_resp.clicked() {
+                        ui.minimize_window();
+                    }
+
+                    let is_max = ui.window_maximized();
+                    let max_icon = if is_max {
+                        IconName::WindowRestore
+                    } else {
+                        IconName::WindowMaximize
+                    };
+                    let ((), max_resp) = ui
+                        .container(
+                            Style::row()
+                                .w(36.0)
+                                .h(30.0)
+                                .rounded(8.0)
+                                .items_center()
+                                .justify_center(),
+                        )
+                        .hover(|s| s.bg(t.nav_hover_bg))
+                        .children_with_response(|ui| {
+                            ui.icon(max_icon)
+                                .size(14)
+                                .text_color(t.on_surface_muted);
+                        });
+                    if max_resp.clicked() {
+                        ui.set_window_maximized(!is_max);
+                    }
+
+                    let ((), close_resp) = ui
+                        .container(
+                            Style::row()
+                                .w(36.0)
+                                .h(30.0)
+                                .rounded(8.0)
+                                .items_center()
+                                .justify_center(),
+                        )
+                        .hover(|s| s.bg(Color::hex(0xE81123)))
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::Close)
+                                .size(14)
+                                .text_color(t.on_surface_muted);
+                        });
+                    if close_resp.clicked() {
+                        ui.request_close();
+                    }
+                });
             });
         });
 
