@@ -1,5 +1,5 @@
 use chrono::Local;
-use snapmail_core::{new_id, OutgoingMessage};
+use snapmail_core::{new_id, OutgoingInlineImage, OutgoingMessage};
 
 pub fn extract_bare_email(input: &str) -> String {
     let trimmed = input.trim();
@@ -211,13 +211,21 @@ pub fn build_rfc5322_message_with_id(msg: &OutgoingMessage) -> (String, Vec<u8>)
 
     let body_crlf = msg.plain_body.replace("\r\n", "\n").replace('\n', "\r\n");
     let body_b64 = encode_base64_wrapped(body_crlf.as_bytes());
+    let html_b64 = msg.html_body.as_deref().map(|html| {
+        let html_crlf = html.replace("\r\n", "\n").replace('\n', "\r\n");
+        encode_base64_wrapped(html_crlf.as_bytes())
+    });
 
     if msg.attachments.is_empty() {
-        out.push_str("Content-Type: text/plain; charset=\"utf-8\"\r\n");
-        out.push_str("Content-Transfer-Encoding: base64\r\n");
-        out.push_str("\r\n");
-        out.push_str(&body_b64);
-        out.push_str("\r\n");
+        match html_b64 {
+            None => write_plain_part(&mut out, &body_b64),
+            Some(ref h_b64) if msg.inline_images.is_empty() => {
+                write_alternative_part(&mut out, &body_b64, h_b64);
+            }
+            Some(ref h_b64) => {
+                write_related_part(&mut out, &body_b64, h_b64, &msg.inline_images);
+            }
+        }
     } else {
         let boundary = format!("snapmail-bnd-{}", new_id());
         out.push_str(&format!(
@@ -225,10 +233,15 @@ pub fn build_rfc5322_message_with_id(msg: &OutgoingMessage) -> (String, Vec<u8>)
         ));
 
         out.push_str(&format!("--{boundary}\r\n"));
-        out.push_str("Content-Type: text/plain; charset=\"utf-8\"\r\n");
-        out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-        out.push_str(&body_b64);
-        out.push_str("\r\n");
+        match html_b64 {
+            None => write_plain_part(&mut out, &body_b64),
+            Some(ref h_b64) if msg.inline_images.is_empty() => {
+                write_alternative_part(&mut out, &body_b64, h_b64);
+            }
+            Some(ref h_b64) => {
+                write_related_part(&mut out, &body_b64, h_b64, &msg.inline_images);
+            }
+        }
 
         for att in &msg.attachments {
             let safe_name = sanitize_quoted_param(&att.filename);
@@ -260,6 +273,77 @@ pub fn build_rfc5322_message_with_id(msg: &OutgoingMessage) -> (String, Vec<u8>)
     }
 
     (bare_msg_id, out.into_bytes())
+}
+
+fn write_plain_part(out: &mut String, body_b64: &str) {
+    out.push_str("Content-Type: text/plain; charset=\"utf-8\"\r\n");
+    out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+    out.push_str(body_b64);
+    out.push_str("\r\n");
+}
+
+fn write_html_part(out: &mut String, html_b64: &str) {
+    out.push_str("Content-Type: text/html; charset=\"utf-8\"\r\n");
+    out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+    out.push_str(html_b64);
+    out.push_str("\r\n");
+}
+
+fn write_alternative_part(out: &mut String, plain_b64: &str, html_b64: &str) {
+    let alt_bnd = format!("snapmail-alt-{}", new_id());
+    out.push_str(&format!(
+        "Content-Type: multipart/alternative; boundary=\"{alt_bnd}\"\r\n\r\n"
+    ));
+    out.push_str(&format!("--{alt_bnd}\r\n"));
+    write_plain_part(out, plain_b64);
+    out.push_str(&format!("--{alt_bnd}\r\n"));
+    write_html_part(out, html_b64);
+    out.push_str(&format!("--{alt_bnd}--\r\n"));
+}
+
+fn write_related_part(
+    out: &mut String,
+    plain_b64: &str,
+    html_b64: &str,
+    inline_images: &[OutgoingInlineImage],
+) {
+    let rel_bnd = format!("snapmail-rel-{}", new_id());
+    out.push_str(&format!(
+        "Content-Type: multipart/related; boundary=\"{rel_bnd}\"\r\n\r\n"
+    ));
+    out.push_str(&format!("--{rel_bnd}\r\n"));
+    write_alternative_part(out, plain_b64, html_b64);
+
+    for img in inline_images {
+        let safe_ct = sanitize_header_value(&img.content_type);
+        let safe_name = sanitize_quoted_param(&img.filename);
+        let name_param = if safe_name.is_ascii() && !safe_name.is_empty() {
+            safe_name
+        } else {
+            ascii_fallback_filename(&img.filename)
+        };
+        let safe_cid = sanitize_header_value(&img.cid)
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .trim()
+            .to_string();
+        out.push_str(&format!("--{rel_bnd}\r\n"));
+        out.push_str(&format!(
+            "Content-Type: {safe_ct}; name=\"{name_param}\"\r\n"
+        ));
+        out.push_str("Content-Transfer-Encoding: base64\r\n");
+        if !safe_cid.is_empty() {
+            out.push_str(&format!("Content-ID: <{safe_cid}>\r\n"));
+        }
+        out.push_str(&format!(
+            "Content-Disposition: inline; filename=\"{name_param}\"\r\n\r\n"
+        ));
+        out.push_str(&encode_base64_wrapped(&img.bytes));
+        out.push_str("\r\n");
+    }
+
+    out.push_str(&format!("--{rel_bnd}--\r\n"));
 }
 
 pub fn dot_stuff_for_smtp(raw: &[u8]) -> Vec<u8> {
@@ -314,6 +398,7 @@ mod tests {
                 content_type: "text/plain\r\nX-CT-Bad: 1".into(),
                 bytes: b"hi".to_vec(),
             }],
+            ..Default::default()
         };
 
         let raw = String::from_utf8(build_rfc5322_message(&msg)).expect("utf8");
@@ -380,5 +465,62 @@ mod tests {
         assert!(raw.contains("Cc: =?UTF-8?B?"));
         assert!(raw.contains("<vanc@example.com>\r\n"));
         assert!(raw.contains("filename*=UTF-8''B%C3%A1o%20c%C3%A1o%20t%C3%A0i%20ch%C3%ADnh.pdf"));
+    }
+
+    #[test]
+    fn html_body_with_inline_image_builds_multipart_related_and_alternative() {
+        let msg = OutgoingMessage {
+            from: "a@example.com".into(),
+            to: vec!["b@example.com".into()],
+            subject: "Rich Sig".into(),
+            plain_body: "Hello\n\n-- \nAlice".into(),
+            html_body: Some("<div>Hello</div><br/><table><tr><td><img src=\"cid:sig-logo@snapmail.local\" /></td><td>Alice</td></tr></table>".into()),
+            inline_images: vec![OutgoingInlineImage {
+                cid: "sig-logo@snapmail.local\r\nX-Evil: 1".into(),
+                filename: "logo.png".into(),
+                content_type: "image/png".into(),
+                bytes: vec![0x89, b'P', b'N', b'G'],
+            }],
+            ..Default::default()
+        };
+        let raw = String::from_utf8(build_rfc5322_message(&msg)).expect("utf8");
+        assert!(raw.contains("Content-Type: multipart/related; boundary=\"snapmail-rel-"));
+        assert!(raw.contains("Content-Type: multipart/alternative; boundary=\"snapmail-alt-"));
+        assert!(raw.contains("Content-Type: text/plain; charset=\"utf-8\""));
+        assert!(raw.contains("Content-Type: text/html; charset=\"utf-8\""));
+        assert!(raw.contains("Content-ID: <sig-logo@snapmail.localX-Evil: 1>"));
+        assert!(raw.contains("Content-Disposition: inline; filename=\"logo.png\""));
+        assert!(!raw.contains("\r\nX-Evil:"));
+    }
+
+    #[test]
+    fn html_body_with_inline_image_and_attachments_nests_mixed_related_alternative() {
+        let msg = OutgoingMessage {
+            from: "a@example.com".into(),
+            to: vec!["b@example.com".into()],
+            subject: "Rich Sig + Attachment".into(),
+            plain_body: "See attached".into(),
+            html_body: Some("<p>See attached</p><img src=\"cid:sig-logo@snapmail.local\"/>".into()),
+            inline_images: vec![OutgoingInlineImage {
+                cid: "sig-logo@snapmail.local".into(),
+                filename: "logo.png".into(),
+                content_type: "image/png".into(),
+                bytes: vec![1, 2, 3, 4],
+            }],
+            attachments: vec![OutgoingAttachment {
+                filename: "report.pdf".into(),
+                content_type: "application/pdf".into(),
+                bytes: b"%PDF-1.4".to_vec(),
+            }],
+            ..Default::default()
+        };
+        let raw = String::from_utf8(build_rfc5322_message(&msg)).expect("utf8");
+        let mixed_pos = raw.find("multipart/mixed").expect("mixed");
+        let rel_pos = raw.find("multipart/related").expect("related");
+        let alt_pos = raw.find("multipart/alternative").expect("alternative");
+        let att_pos = raw.find("Content-Disposition: attachment; filename=\"report.pdf\"").expect("att");
+        assert!(mixed_pos < rel_pos);
+        assert!(rel_pos < alt_pos);
+        assert!(alt_pos < att_pos);
     }
 }

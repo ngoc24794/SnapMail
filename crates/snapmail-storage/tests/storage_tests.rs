@@ -633,6 +633,7 @@ fn save_sent_message_and_extract_attachment() {
         in_reply_to: Some("<orig-1@partner.vn>".to_string()),
         references: Some("<root@partner.vn> <orig-1@partner.vn>".to_string()),
         attachments: vec![],
+        ..Default::default()
     };
 
     let saved = store
@@ -1122,6 +1123,7 @@ fn signatures_crud_and_single_default_per_account() {
             include_on_new: true,
             include_on_reply: true,
             updated_at: 0,
+            ..Default::default()
         })
         .unwrap();
     assert!(!s1.id.is_empty());
@@ -1137,6 +1139,7 @@ fn signatures_crud_and_single_default_per_account() {
             include_on_new: true,
             include_on_reply: false,
             updated_at: 0,
+            ..Default::default()
         })
         .unwrap();
     let list = store.list_signatures(Some(&acc.id)).unwrap();
@@ -1202,4 +1205,52 @@ fn contacts_crud_search_touch_and_harvest() {
 
     store.delete_contact(&c1.id).unwrap();
     assert_eq!(store.list_contacts(None).unwrap().len(), 3);
+}
+
+#[test]
+fn rich_two_column_signature_round_trip() {
+    let (_dir, store) = open_temp_store();
+    let acc = store
+        .upsert_account("rich@example.vn", "pop3s", "mail.example.vn", 995)
+        .unwrap();
+
+    let sig = store
+        .upsert_signature(&snapmail_core::EmailSignature {
+            id: String::new(),
+            account_id: acc.id.clone(),
+            name: "Corporate 2-Col".into(),
+            body: String::new(),
+            layout: snapmail_core::SignatureLayout::TwoColumn,
+            left_column: "Nguyễn Ngọc\nSenior Engineer".into(),
+            right_column: "Phone: +84 909 000 111\nWeb: https://snapmail.local".into(),
+            image_path: Some("C:/tmp/logo.png".into()),
+            image_width: 140,
+            image_position: snapmail_core::SignatureImagePosition::Right,
+            show_divider: false,
+            is_default: true,
+            include_on_new: true,
+            include_on_reply: true,
+            updated_at: 0,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let fetched = store.get_signature(&sig.id).unwrap().expect("get_signature");
+    assert_eq!(fetched.layout, snapmail_core::SignatureLayout::TwoColumn);
+    assert_eq!(fetched.left_column, "Nguyễn Ngọc\nSenior Engineer");
+    assert_eq!(
+        fetched.right_column,
+        "Phone: +84 909 000 111\nWeb: https://snapmail.local"
+    );
+    assert_eq!(fetched.image_path.as_deref(), Some("C:/tmp/logo.png"));
+    assert_eq!(fetched.image_width, 140);
+    assert_eq!(
+        fetched.image_position,
+        snapmail_core::SignatureImagePosition::Right
+    );
+    assert!(!fetched.show_divider);
+
+    let list = store.list_signatures(Some(&acc.id)).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0], fetched);
 }

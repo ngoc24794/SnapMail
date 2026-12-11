@@ -447,7 +447,7 @@ async fn run_worker(
                 }
                 Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
             },
-            AppCommand::SendMessage { draft_id, message } => {
+            AppCommand::SendMessage { draft_id, mut message } => {
                 emit(&event_tx, &waker, AppEvent::SendStarted);
                 if active_account.host == "offline.local" {
                     emit(
@@ -459,6 +459,7 @@ async fn run_worker(
                         ),
                     );
                 } else {
+                    assemble_rich_signature_for_send(&store, &mut message);
                     match store
                         .get_account_settings(&active_account.id)
                         .and_then(|settings| {
@@ -826,6 +827,10 @@ async fn run_worker(
                 if sig.account_id.trim().is_empty() {
                     sig.account_id = active_account.id.clone();
                 }
+                if let Err(err_msg) = persist_signature_image(&data_dir, &mut sig) {
+                    emit(&event_tx, &waker, AppEvent::Error(err_msg));
+                    continue;
+                }
                 match store.upsert_signature(&sig) {
                     Ok(saved) => {
                         emit(&event_tx, &waker, AppEvent::SignatureSaved(saved));
@@ -838,6 +843,7 @@ async fn run_worker(
             }
             AppCommand::DeleteSignature(id) => match store.delete_signature(&id) {
                 Ok(()) => {
+                    remove_signature_images(&data_dir.join("signatures"), &id);
                     if let Ok(sigs) = store.list_signatures(Some(&active_account.id)) {
                         emit(&event_tx, &waker, AppEvent::SignaturesLoaded(sigs));
                     }
@@ -1660,6 +1666,160 @@ fn seed_demo_messages(store: &MailStore, account_id: &str) -> Result<(), MailErr
     Ok(())
 }
 
+const MAX_SIGNATURE_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+
+fn signature_image_mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn remove_signature_images(sig_dir: &Path, sig_id: &str) {
+    if sig_id.trim().is_empty() || !sig_dir.exists() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(sig_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some(sig_id) {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn persist_signature_image(
+    data_dir: &Path,
+    sig: &mut snapmail_core::EmailSignature,
+) -> Result<(), String> {
+    if sig.id.trim().is_empty() {
+        sig.id = snapmail_core::new_id();
+    }
+    let sig_dir = data_dir.join("signatures");
+    let Some(src_str) = sig
+        .image_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        remove_signature_images(&sig_dir, &sig.id);
+        sig.image_path = None;
+        return Ok(());
+    };
+
+    let src_path = Path::new(&src_str);
+    if let (Ok(canon_dir), Ok(canon_src)) = (fs::canonicalize(&sig_dir), fs::canonicalize(src_path)) {
+        if canon_src.starts_with(&canon_dir) {
+            return Ok(());
+        }
+    }
+
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| signature_image_mime_for_ext(e).is_some())
+        .ok_or_else(|| {
+            "Unsupported signature image format. Please choose a PNG, JPG, GIF, or WebP file."
+                .to_string()
+        })?;
+
+    let bytes = fs::read(src_path)
+        .map_err(|e| format!("Failed to read signature image '{}': {e}", src_path.display()))?;
+    if bytes.len() > MAX_SIGNATURE_IMAGE_BYTES {
+        return Err(format!(
+            "Signature image exceeds 2 MB limit ({:.1} MB).",
+            bytes.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+
+    fs::create_dir_all(&sig_dir)
+        .map_err(|e| format!("Failed to create signatures folder: {e}"))?;
+    remove_signature_images(&sig_dir, &sig.id);
+    let dest = sig_dir.join(format!("{}.{}", sig.id, ext));
+    fs::write(&dest, &bytes)
+        .map_err(|e| format!("Failed to save signature image: {e}"))?;
+    sig.image_path = Some(dest.to_string_lossy().to_string());
+    Ok(())
+}
+
+fn assemble_rich_signature_for_send(store: &MailStore, msg: &mut OutgoingMessage) {
+    if msg.html_body.is_some() {
+        return;
+    }
+    let Some(ref sig_id) = msg.signature_id else {
+        return;
+    };
+    let Ok(Some(sig)) = store.get_signature(sig_id) else {
+        return;
+    };
+
+    let plain_sig = sig.render_plain_text();
+    let (body_above_sig, has_plain_sig) = if let Some(pos) = msg.plain_body.rfind("\n-- \n") {
+        (msg.plain_body[..pos].trim_end().to_string(), true)
+    } else if msg.plain_body.starts_with("-- \n") {
+        (String::new(), true)
+    } else {
+        (msg.plain_body.trim_end().to_string(), false)
+    };
+
+    if !has_plain_sig && !plain_sig.is_empty() {
+        if body_above_sig.is_empty() {
+            msg.plain_body = format!("-- \n{plain_sig}");
+        } else {
+            msg.plain_body = format!("{body_above_sig}\n\n-- \n{plain_sig}");
+        }
+    }
+
+    if !sig.is_rich() {
+        return;
+    }
+
+    const SIG_CID: &str = "sig-logo@snapmail.local";
+    let mut image_cid: Option<&str> = None;
+    if let Some(ref img_path_str) = sig.image_path {
+        let img_path = Path::new(img_path_str);
+        if let Some(ext) = img_path.extension().and_then(|e| e.to_str()) {
+            if let Some(ct) = signature_image_mime_for_ext(ext) {
+                if let Ok(bytes) = fs::read(img_path) {
+                    if !bytes.is_empty() && bytes.len() <= MAX_SIGNATURE_IMAGE_BYTES {
+                        let filename = img_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("signature-logo.png")
+                            .to_string();
+                        msg.inline_images.push(snapmail_core::OutgoingInlineImage {
+                            cid: SIG_CID.to_string(),
+                            filename,
+                            content_type: ct.to_string(),
+                            bytes,
+                        });
+                        image_cid = Some(SIG_CID);
+                    }
+                }
+            }
+        }
+    }
+
+    let body_html = snapmail_core::text_to_html_lines(&body_above_sig);
+    let sig_html = sig.render_html(image_cid);
+    let full_html = if body_html.is_empty() {
+        format!(
+            "<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.5;color:#1e293b;\">{sig_html}</div>"
+        )
+    } else {
+        format!(
+            "<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.5;color:#1e293b;\">{body_html}<br/><br/><div>{sig_html}</div></div>"
+        )
+    };
+    msg.html_body = Some(full_html);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1720,5 +1880,69 @@ mod tests {
             let dir = resolve_data_dir();
             assert!(dir.is_absolute(), "expected absolute data dir, got {dir:?}");
         }
+    }
+
+    #[test]
+    fn persist_signature_image_and_assemble_rich_mime_round_trip() {
+        let root = env::temp_dir().join(format!("snapmail-sig-test-{}", snapmail_core::new_id()));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join("snapmail.db");
+        let blobs_dir = data_dir.join("blobs");
+        let store = MailStore::open(&db_path, &blobs_dir).unwrap();
+        let acc = store
+            .upsert_account("me@example.com", "pop3s", "mail.example.com", 995)
+            .unwrap();
+
+        let src_img = root.join("logo.png");
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 0];
+        fs::write(&src_img, &png_bytes).unwrap();
+
+        let mut sig = snapmail_core::EmailSignature {
+            id: String::new(),
+            account_id: acc.id.clone(),
+            name: "Work 2-Col".into(),
+            layout: snapmail_core::SignatureLayout::TwoColumn,
+            left_column: "Alice\nLead".into(),
+            right_column: "SnapMail\nhttps://snapmail.local".into(),
+            image_path: Some(src_img.to_string_lossy().to_string()),
+            image_width: 120,
+            image_position: snapmail_core::SignatureImagePosition::Left,
+            show_divider: true,
+            ..Default::default()
+        };
+        persist_signature_image(&data_dir, &mut sig).expect("persist image");
+        let persisted_path = PathBuf::from(sig.image_path.as_deref().unwrap());
+        assert!(persisted_path.starts_with(data_dir.join("signatures")));
+        assert!(persisted_path.exists());
+
+        let saved_sig = store.upsert_signature(&sig).unwrap();
+        let mut msg = OutgoingMessage {
+            from: "me@example.com".into(),
+            to: vec!["you@example.com".into()],
+            subject: "Rich Sig Test".into(),
+            plain_body: "Hi there!".into(),
+            signature_id: Some(saved_sig.id.clone()),
+            ..Default::default()
+        };
+        assemble_rich_signature_for_send(&store, &mut msg);
+        assert!(msg.plain_body.contains("-- \nAlice\nLead\nSnapMail"));
+        assert!(msg
+            .html_body
+            .as_deref()
+            .unwrap()
+            .contains("cid:sig-logo@snapmail.local"));
+        assert_eq!(msg.inline_images.len(), 1);
+        assert_eq!(msg.inline_images[0].bytes, png_bytes);
+
+        let raw_eml = snapmail_smtp::build_rfc5322_message(&msg);
+        let parsed = snapmail_mime::parse_raw_email(&raw_eml).expect("parse round-trip");
+        assert!(parsed.html_body.as_deref().unwrap().contains("cid:sig-logo@snapmail.local"));
+        assert!(parsed.plain_body.contains("Hi there!"));
+        let inline = snapmail_mime::extract_inline_images(&raw_eml);
+        assert_eq!(inline.len(), 1);
+        assert_eq!(inline[0].cid, "sig-logo@snapmail.local");
+        assert_eq!(inline[0].bytes, png_bytes);
+        let _ = fs::remove_dir_all(&root);
     }
 }

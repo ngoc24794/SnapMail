@@ -859,6 +859,7 @@ impl SnapMailApp {
             in_reply_to,
             references,
             attachments: c.attachments.clone(),
+            ..Default::default()
         };
         self.is_sending = true;
         self.composer_status = Some((
@@ -4337,6 +4338,7 @@ impl SnapMailApp {
                     in_reply_to: None,
                     references: None,
                     attachments: modal.attachments.clone(),
+                    ..Default::default()
                 };
                 self.is_sending = true;
                 modal.status = Some((

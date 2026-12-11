@@ -3561,6 +3561,7 @@ fn render_signatures_tab(
                                         include_on_new: state.sig_include_on_new,
                                         include_on_reply: state.sig_include_on_reply,
                                         updated_at: 0,
+                                        ..Default::default()
                                     };
                                     state.editing_sig_id = Some(sig.id.clone());
                                     state.sig_banner = None;

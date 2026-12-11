@@ -7,8 +7,8 @@ use rusqlite::{params, params_from_iter, types::Value, Connection, OpenFlags, Op
 use snapmail_core::{
     new_id, Account, AccountSettings, Contact, Draft, EmailSignature, ExtractedAttachment, Folder,
     Label, MailError, MessageDetail, MessageFilter, MessageHeader, OutgoingMessage, RuleActions,
-    TlsMode, FOLDER_ARCHIVE, FOLDER_DRAFTS, FOLDER_INBOX, FOLDER_SENT, FOLDER_TRASH,
-    SYSTEM_FOLDERS,
+    SignatureImagePosition, SignatureLayout, TlsMode, FOLDER_ARCHIVE, FOLDER_DRAFTS, FOLDER_INBOX,
+    FOLDER_SENT, FOLDER_TRASH, SYSTEM_FOLDERS,
 };
 use snapmail_mime::{extract_attachment, parse_raw_email};
 
@@ -275,6 +275,13 @@ impl MailStore {
             "ALTER TABLE messages ADD COLUMN cc_addr TEXT",
             "ALTER TABLE messages ADD COLUMN attachment_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE drafts ADD COLUMN attachments_json TEXT",
+            "ALTER TABLE signatures ADD COLUMN layout TEXT NOT NULL DEFAULT 'single'",
+            "ALTER TABLE signatures ADD COLUMN left_column TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE signatures ADD COLUMN right_column TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE signatures ADD COLUMN image_path TEXT",
+            "ALTER TABLE signatures ADD COLUMN image_width INTEGER NOT NULL DEFAULT 110",
+            "ALTER TABLE signatures ADD COLUMN image_position TEXT NOT NULL DEFAULT 'left'",
+            "ALTER TABLE signatures ADD COLUMN show_divider INTEGER NOT NULL DEFAULT 1",
         ] {
             if let Err(err) = self.conn.execute(sql, []) {
                 let msg = err.to_string();
@@ -1867,7 +1874,8 @@ impl MailStore {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, account_id, name, body, is_default, include_on_new, include_on_reply, updated_at
+                    "SELECT id, account_id, name, body, is_default, include_on_new, include_on_reply, updated_at,
+                            layout, left_column, right_column, image_path, image_width, image_position, show_divider
                      FROM signatures
                      WHERE account_id = ?1
                      ORDER BY is_default DESC, name ASC, id ASC",
@@ -1883,7 +1891,8 @@ impl MailStore {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, account_id, name, body, is_default, include_on_new, include_on_reply, updated_at
+                    "SELECT id, account_id, name, body, is_default, include_on_new, include_on_reply, updated_at,
+                            layout, left_column, right_column, image_path, image_width, image_position, show_divider
                      FROM signatures
                      ORDER BY is_default DESC, name ASC, id ASC",
                 )
@@ -1898,6 +1907,20 @@ impl MailStore {
         Ok(out)
     }
 
+    pub fn get_signature(&self, id: &str) -> Result<Option<EmailSignature>, MailError> {
+        self.conn
+            .query_row(
+                "SELECT id, account_id, name, body, is_default, include_on_new, include_on_reply, updated_at,
+                        layout, left_column, right_column, image_path, image_width, image_position, show_divider
+                 FROM signatures
+                 WHERE id = ?1",
+                params![id],
+                row_to_signature,
+            )
+            .optional()
+            .map_err(map_sqlite_err)
+    }
+
     pub fn upsert_signature(&self, sig: &EmailSignature) -> Result<EmailSignature, MailError> {
         let mut saved = sig.clone();
         if saved.id.trim().is_empty() {
@@ -1907,6 +1930,13 @@ impl MailStore {
         if saved.name.is_empty() {
             return Err(MailError::Storage("signature name cannot be empty".into()));
         }
+        saved.image_width = saved.clamped_image_width();
+        saved.image_path = saved
+            .image_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         saved.updated_at = Utc::now().timestamp();
 
         let tx = self.conn.unchecked_transaction().map_err(map_sqlite_err)?;
@@ -1919,8 +1949,9 @@ impl MailStore {
         }
         tx.execute(
             "INSERT INTO signatures (
-                id, account_id, name, body, is_default, include_on_new, include_on_reply, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                id, account_id, name, body, is_default, include_on_new, include_on_reply, updated_at,
+                layout, left_column, right_column, image_path, image_width, image_position, show_divider
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 account_id = excluded.account_id,
                 name = excluded.name,
@@ -1928,7 +1959,14 @@ impl MailStore {
                 is_default = excluded.is_default,
                 include_on_new = excluded.include_on_new,
                 include_on_reply = excluded.include_on_reply,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                layout = excluded.layout,
+                left_column = excluded.left_column,
+                right_column = excluded.right_column,
+                image_path = excluded.image_path,
+                image_width = excluded.image_width,
+                image_position = excluded.image_position,
+                show_divider = excluded.show_divider",
             params![
                 saved.id,
                 saved.account_id,
@@ -1938,6 +1976,13 @@ impl MailStore {
                 i64::from(saved.include_on_new),
                 i64::from(saved.include_on_reply),
                 saved.updated_at,
+                saved.layout.as_str(),
+                saved.left_column,
+                saved.right_column,
+                saved.image_path,
+                i64::from(saved.image_width),
+                saved.image_position.as_str(),
+                i64::from(saved.show_divider),
             ],
         )
         .map_err(map_sqlite_err)?;
@@ -2202,11 +2247,24 @@ impl MailStore {
 }
 
 fn row_to_signature(row: &rusqlite::Row<'_>) -> rusqlite::Result<EmailSignature> {
+    let layout_raw: Option<String> = row.get(8)?;
+    let image_width_raw: Option<i64> = row.get(12)?;
+    let image_pos_raw: Option<String> = row.get(13)?;
+    let show_divider_raw: Option<i64> = row.get(14)?;
     Ok(EmailSignature {
         id: row.get(0)?,
         account_id: row.get(1)?,
         name: row.get(2)?,
         body: row.get(3)?,
+        layout: SignatureLayout::from_str_lossy(layout_raw.as_deref().unwrap_or("single")),
+        left_column: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+        right_column: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+        image_path: row.get::<_, Option<String>>(11)?.filter(|s| !s.trim().is_empty()),
+        image_width: image_width_raw.unwrap_or(110).clamp(48, 320) as u32,
+        image_position: SignatureImagePosition::from_str_lossy(
+            image_pos_raw.as_deref().unwrap_or("left"),
+        ),
+        show_divider: show_divider_raw.unwrap_or(1) != 0,
         is_default: row.get::<_, i64>(4)? != 0,
         include_on_new: row.get::<_, i64>(5)? != 0,
         include_on_reply: row.get::<_, i64>(6)? != 0,
