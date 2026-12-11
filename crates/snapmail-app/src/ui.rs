@@ -1955,18 +1955,29 @@ impl SnapMailApp {
 
                 // Segmented Frosted Pill Filter Bar (All | Unread | Attachments)
                 if !is_drafts_view {
-                    let tray_bg = if t.is_dark {
-                        t.glass_search
+                    let (tray_bg, tray_border) = if t.is_dark {
+                        (
+                            Color::hex(0x020617).alpha(0.45),
+                            Color::hex(0xFFFFFF).alpha(0.08),
+                        )
                     } else {
-                        Color::hex(0xFFFFFF).alpha(0.55)
+                        (
+                            Color::hex(0xE2E8F0).alpha(0.50),
+                            Color::hex(0xCBD5E1).alpha(0.55),
+                        )
+                    };
+                    let active_pill_border = if t.is_dark {
+                        Color::hex(0xFFFFFF).alpha(0.10)
+                    } else {
+                        Color::hex(0xCBD5E1).alpha(0.55)
                     };
                     ui.container(
                         Style::row()
                             .w_fill()
                             .rounded(RADIUS_LG)
-                            .p(4.0)
+                            .p(3.0)
                             .bg(tray_bg)
-                            .border(1.0, t.glass_border)
+                            .border(1.0, tray_border)
                             .gap(4.0)
                             .items_center(),
                     )
@@ -1996,27 +2007,25 @@ impl SnapMailApp {
                         ];
                         for (pill, label) in pills {
                             let active = self.list_pill == pill;
-                            let bg = if active {
-                                t.toolbar_btn_elevated
-                            } else {
-                                t.toolbar_bg
-                            };
                             let fg = if active {
                                 t.on_surface
                             } else {
                                 t.on_surface_muted
                             };
+                            let mut pill_style = Style::row()
+                                .w_fill()
+                                .rounded(8.0)
+                                .py(5.0)
+                                .px(8.0)
+                                .items_center()
+                                .justify_center();
+                            if active {
+                                pill_style = pill_style
+                                    .bg(t.toolbar_btn_elevated)
+                                    .border(1.0, active_pill_border);
+                            }
                             let ((), resp) = ui
-                                .container(
-                                    Style::row()
-                                        .w_fill()
-                                        .bg(bg)
-                                        .rounded(8.0)
-                                        .py(5.0)
-                                        .px(8.0)
-                                        .items_center()
-                                        .justify_center(),
-                                )
+                                .container(pill_style)
                                 .hover(|s| {
                                     if active {
                                         s.bg(t.toolbar_btn_elevated)
@@ -2677,20 +2686,19 @@ impl SnapMailApp {
                                 Lang::En => "Star",
                                 Lang::Vi => "Gắn sao",
                             };
+                            let mut star_style = Style::row()
+                                .rounded(8.0)
+                                .px(8.0)
+                                .py(5.0)
+                                .gap(4.0)
+                                .items_center();
+                            if detail.header.is_starred {
+                                star_style = star_style
+                                    .bg(t.toolbar_btn_elevated)
+                                    .border(1.0, t.glass_border);
+                            }
                             let ((), star_resp) = ui
-                                .container(
-                                    Style::row()
-                                        .rounded(8.0)
-                                        .px(8.0)
-                                        .py(5.0)
-                                        .gap(4.0)
-                                        .items_center()
-                                        .bg(if detail.header.is_starred {
-                                            t.toolbar_btn_elevated
-                                        } else {
-                                            t.toolbar_bg
-                                        }),
-                                )
+                                .container(star_style)
                                 .hover(|s| s.bg(t.nav_hover_bg))
                                 .children_with_response(|ui| {
                                     ui.text(star_label)
@@ -2717,8 +2725,7 @@ impl SnapMailApp {
                                         .rounded(8.0)
                                         .px(8.0)
                                         .py(5.0)
-                                        .items_center()
-                                        .bg(t.toolbar_bg),
+                                        .items_center(),
                                 )
                                 .hover(|s| s.bg(t.nav_hover_bg))
                                 .children_with_response(|ui| {
@@ -2797,8 +2804,7 @@ impl SnapMailApp {
                                         .rounded(8.0)
                                         .px(8.0)
                                         .py(5.0)
-                                        .items_center()
-                                        .bg(t.toolbar_bg),
+                                        .items_center(),
                                 )
                                 .hover(|s| s.bg(t.nav_hover_bg))
                                 .children_with_response(|ui| {
@@ -2885,8 +2891,7 @@ impl SnapMailApp {
                                         .rounded(8.0)
                                         .px(8.0)
                                         .py(5.0)
-                                        .items_center()
-                                        .bg(t.toolbar_bg),
+                                        .items_center(),
                                 )
                                 .hover(|s| s.bg(t.nav_hover_bg))
                                 .children_with_response(|ui| {
@@ -2900,7 +2905,7 @@ impl SnapMailApp {
                                     Some(simplify_sender_addr(&detail.header.from_addr));
                             }
 
-                            ui.container(Style::column().w(1.0).h(16.0).bg(t.glass_border));
+                            ui.container(Style::column().w(1.0).h(16.0).bg(t.glass_border_subtle));
 
                             // Archive
                             let archive_label = match self.lang {
@@ -2913,8 +2918,7 @@ impl SnapMailApp {
                                         .rounded(8.0)
                                         .px(8.0)
                                         .py(5.0)
-                                        .items_center()
-                                        .bg(t.toolbar_bg),
+                                        .items_center(),
                                 )
                                 .hover(|s| s.bg(t.nav_hover_bg))
                                 .children_with_response(|ui| {
@@ -2947,8 +2951,7 @@ impl SnapMailApp {
                                         .rounded(8.0)
                                         .px(8.0)
                                         .py(5.0)
-                                        .items_center()
-                                        .bg(t.toolbar_bg),
+                                        .items_center(),
                                 )
                                 .hover(|s| s.bg(t.danger_hover_bg))
                                 .children_with_response(|ui| {
@@ -3127,7 +3130,7 @@ impl SnapMailApp {
                                                     } else {
                                                         t.on_surface
                                                     };
-                                                    ui.row().items_center().gap(4.0).children(|ui| {
+                                                    ui.row().items_start().gap(4.0).children(|ui| {
                                                         ui.text(to_prefix)
                                                             .text_size(12.0)
                                                             .text_color(t.on_surface_muted);
@@ -3141,11 +3144,13 @@ impl SnapMailApp {
                                             });
                                         });
 
-                                        ui.text(format_full_date(detail.header.date_ts, self.lang))
-                                            .text_size(12.0)
-                                            .mono()
-                                            .text_color(t.on_surface_muted)
-                                            .tabular_nums(true);
+                                        ui.container(Style::row().min_w(150.0).justify_end()).children(|ui| {
+                                            ui.text(format_full_date(detail.header.date_ts, self.lang))
+                                                .text_size(12.0)
+                                                .mono()
+                                                .text_color(t.on_surface_muted)
+                                                .tabular_nums(true);
+                                        });
                                     });
                             });
 
@@ -4323,25 +4328,21 @@ fn toolbar_action_btn(
     key_hint: Option<&str>,
     active: bool,
 ) -> bool {
-    let bg = if active {
-        t.toolbar_btn_elevated
-    } else {
-        t.toolbar_bg
-    };
-    let border = if active { t.primary } else { t.toolbar_bg };
     let text_color = if active { t.primary } else { t.on_surface_muted };
+    let mut style = Style::row()
+        .rounded(8.0)
+        .px(8.0)
+        .py(5.0)
+        .gap(5.0)
+        .items_center();
+    if active {
+        style = style
+            .bg(t.toolbar_btn_elevated)
+            .border(1.0, t.primary);
+    }
 
     let ((), resp) = ui
-        .container(
-            Style::row()
-                .bg(bg)
-                .border(1.0, border)
-                .rounded(8.0)
-                .px(8.0)
-                .py(5.0)
-                .gap(5.0)
-                .items_center(),
-        )
+        .container(style)
         .hover(|s| {
             if active {
                 s.bg(t.toolbar_btn_elevated)
@@ -4506,16 +4507,6 @@ fn sidebar_nav_row(
     primary_badge: bool,
     active: bool,
 ) -> bool {
-    let row_bg = if active {
-        t.nav_active_bg
-    } else {
-        t.glass_sidebar
-    };
-    let row_border = if active {
-        t.nav_active_border
-    } else {
-        t.glass_sidebar
-    };
     let text_color = if active {
         t.on_surface
     } else {
@@ -4527,18 +4518,21 @@ fn sidebar_nav_row(
         t.on_surface_muted
     };
 
+    let mut style = Style::row()
+        .w_fill()
+        .h(36.0)
+        .rounded(RADIUS_LG)
+        .px(10.0)
+        .items_center()
+        .justify_between();
+    if active {
+        style = style
+            .bg(t.nav_active_bg)
+            .border(1.0, t.nav_active_border);
+    }
+
     let ((), resp) = ui
-        .container(
-            Style::row()
-                .w_fill()
-                .h(36.0)
-                .bg(row_bg)
-                .border(1.0, row_border)
-                .rounded(RADIUS_LG)
-                .px(10.0)
-                .items_center()
-                .justify_between(),
-        )
+        .container(style)
         .hover(|s| {
             if active {
                 s.bg(t.nav_active_bg)
