@@ -198,8 +198,8 @@ pub(crate) fn compose_contacts_btn(lang: Lang) -> &'static str {
 pub(crate) fn compose_contacts_tip(lang: Lang) -> &'static str {
     tr(
         lang,
-        "Pick recipients from your Contacts",
-        "Chọn người nhận từ sổ liên lạc",
+        "Pick recipients from your Contacts (Ctrl+Shift+K)",
+        "Chọn người nhận từ sổ liên lạc (Ctrl+Shift+K)",
     )
 }
 
@@ -230,8 +230,8 @@ pub(crate) fn compose_signature_none(lang: Lang) -> &'static str {
 pub(crate) fn compose_signature_tip(lang: Lang) -> &'static str {
     tr(
         lang,
-        "Switch or remove email signature",
-        "Chọn hoặc bỏ chữ ký thư",
+        "Select or cycle signature (Ctrl+Shift+G)",
+        "Chọn hoặc đổi nhanh chữ ký (Ctrl+Shift+G)",
     )
 }
 
@@ -258,6 +258,71 @@ pub(crate) fn compose_discard_btn(lang: Lang) -> &'static str {
 
 pub(crate) fn compose_ready_label(lang: Lang) -> &'static str {
     tr(lang, "Draft ready · Esc to close", "Sẵn sàng · Esc để đóng")
+}
+
+pub(crate) fn compose_shortcuts_btn(lang: Lang) -> &'static str {
+    tr(lang, "Shortcuts", "Phím tắt")
+}
+
+pub(crate) fn compose_shortcuts_tip(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Keyboard shortcuts (F1 or Ctrl+/)",
+        "Bảng phím tắt soạn thư (F1 hoặc Ctrl+/)",
+    )
+}
+
+pub(crate) fn compose_shortcuts_title(lang: Lang) -> &'static str {
+    tr(lang, "Compose Keyboard Shortcuts", "Phím tắt soạn thư")
+}
+
+pub(crate) fn compose_cc_tip(lang: Lang) -> &'static str {
+    tr(lang, "Toggle Cc field (Ctrl+Shift+C)", "Hiện/ẩn trường Cc (Ctrl+Shift+C)")
+}
+
+pub(crate) fn compose_bcc_tip(lang: Lang) -> &'static str {
+    tr(lang, "Toggle Bcc field (Ctrl+Shift+B)", "Hiện/ẩn trường Bcc (Ctrl+Shift+B)")
+}
+
+pub(crate) fn compose_attach_tip(lang: Lang) -> &'static str {
+    tr(lang, "Attach files (Ctrl+Shift+A)", "Đính kèm tệp (Ctrl+Shift+A)")
+}
+
+pub(crate) fn compose_save_draft_tip(lang: Lang) -> &'static str {
+    tr(lang, "Save draft immediately (Ctrl+S)", "Lưu nháp ngay (Ctrl+S)")
+}
+
+pub(crate) fn compose_discard_tip(lang: Lang) -> &'static str {
+    tr(lang, "Discard draft (Ctrl+Shift+D)", "Hủy thư nháp (Ctrl+Shift+D)")
+}
+
+pub(crate) fn compose_shortcut_rows(lang: Lang) -> &'static [(&'static str, &'static str)] {
+    match lang {
+        Lang::En => &[
+            ("Ctrl+Enter", "Send email"),
+            ("Ctrl+S", "Save draft"),
+            ("Ctrl+Shift+K", "Toggle Contacts picker"),
+            ("Ctrl+Shift+C / B", "Show & focus Cc / Bcc"),
+            ("Ctrl+Shift+T", "Focus To field"),
+            ("Ctrl+Shift+A", "Attach files"),
+            ("Ctrl+Shift+G", "Cycle signature"),
+            ("Ctrl+Shift+D", "Discard draft"),
+            ("↑/↓ + Enter/Tab", "Select contact / next field"),
+            ("F1 / Ctrl+/ · Esc", "Shortcuts · Close"),
+        ],
+        Lang::Vi => &[
+            ("Ctrl+Enter", "Gửi thư"),
+            ("Ctrl+S", "Lưu nháp ngay"),
+            ("Ctrl+Shift+K", "Mở / đóng Danh bạ"),
+            ("Ctrl+Shift+C / B", "Mở & trỏ vào Cc / Bcc"),
+            ("Ctrl+Shift+T", "Trỏ vào trường Đến"),
+            ("Ctrl+Shift+A", "Đính kèm tệp"),
+            ("Ctrl+Shift+G", "Đổi nhanh chữ ký"),
+            ("Ctrl+Shift+D", "Hủy thư nháp"),
+            ("↑/↓ + Enter/Tab", "Chọn liên hệ / chuyển ô"),
+            ("F1 / Ctrl+/ · Esc", "Phím tắt · Đóng"),
+        ],
+    }
 }
 
 pub(crate) fn settings_signatures_tab(lang: Lang) -> &'static str {

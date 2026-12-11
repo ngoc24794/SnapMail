@@ -4460,6 +4460,56 @@ fn render_general_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Setting
                     render_shortcut_row(
                         ui,
                         t,
+                        "Ctrl+S",
+                        if is_vi {
+                            "Lưu nháp ngay khi đang soạn"
+                        } else {
+                            "Save draft in composer"
+                        },
+                    );
+                    render_shortcut_row(
+                        ui,
+                        t,
+                        "Ctrl+Shift+K",
+                        if is_vi {
+                            "Mở / đóng sổ Danh bạ khi soạn thư"
+                        } else {
+                            "Toggle Contacts picker in composer"
+                        },
+                    );
+                    render_shortcut_row(
+                        ui,
+                        t,
+                        "Ctrl+Shift+C / B",
+                        if is_vi {
+                            "Mở & trỏ nhanh vào trường Cc / Bcc"
+                        } else {
+                            "Show & focus Cc / Bcc field"
+                        },
+                    );
+                    render_shortcut_row(
+                        ui,
+                        t,
+                        "Ctrl+Shift+A / G",
+                        if is_vi {
+                            "Đính kèm tệp / Đổi nhanh chữ ký"
+                        } else {
+                            "Attach files / Cycle signature"
+                        },
+                    );
+                    render_shortcut_row(
+                        ui,
+                        t,
+                        "F1 / Ctrl+/",
+                        if is_vi {
+                            "Mở bảng phím tắt trong cửa sổ soạn thư"
+                        } else {
+                            "Toggle compose shortcuts cheat-sheet"
+                        },
+                    );
+                    render_shortcut_row(
+                        ui,
+                        t,
                         "Esc",
                         if is_vi {
                             "Đóng cửa sổ nổi / hủy"

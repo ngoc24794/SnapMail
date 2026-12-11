@@ -340,6 +340,15 @@ impl SnapMailApp {
                 modal.body = "Chào anh Quân,\n\nBên mình đã nhận được tài liệu nghiệm thu và đang tiến hành kiểm tra.".to_string();
                 compose_modal = Some(modal);
             }
+            Some("compose-shortcuts") => {
+                let mut modal = ComposeModalState::new(account_id.clone());
+                modal.to_addrs = "quan.tran@partner.vn".to_string();
+                modal.subject = "Báo cáo tiến độ PoC tuần 2".to_string();
+                modal.body = "Chào anh Quân,\n\nBên mình đã nhận được tài liệu nghiệm thu và đang tiến hành kiểm tra.".to_string();
+                modal.show_shortcuts_help = true;
+                modal.refresh_initial_focus();
+                compose_modal = Some(modal);
+            }
             Some("contacts") => contacts_modal.open(),
             Some("settings-accounts") => pending_open_settings = Some(0),
             Some("settings-rules") => pending_open_settings = Some(1),
@@ -532,6 +541,7 @@ impl SnapMailApp {
     fn open_compose_modal_to(&mut self, to_addr: String) {
         let mut modal = ComposeModalState::new(self.account_id.clone());
         modal.to_addrs = to_addr;
+        modal.refresh_initial_focus();
         if let Some(sig) = self
             .signatures
             .iter()
@@ -562,7 +572,7 @@ impl SnapMailApp {
                 },
             ))
         };
-        self.compose_modal = Some(ComposeModalState {
+        let mut modal = ComposeModalState {
             draft_id: Some(draft.id.clone()),
             account_id: draft.account_id.clone(),
             reply_to_message_id: draft.reply_to_message_id.clone(),
@@ -578,7 +588,9 @@ impl SnapMailApp {
             attachment_paths,
             status,
             ..ComposeModalState::new(draft.account_id.clone())
-        });
+        };
+        modal.refresh_initial_focus();
+        self.compose_modal = Some(modal);
     }
 
     fn start_pick_files(&mut self, target: PickFilesTarget, waker: Waker) {

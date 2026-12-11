@@ -29,6 +29,16 @@ pub enum RecipientField {
     Bcc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeFocusTarget {
+    To,
+    Cc,
+    Bcc,
+    Subject,
+    Body,
+    ContactPicker,
+}
+
 #[derive(Debug, Clone)]
 pub struct ComposeModalState {
     pub draft_id: Option<String>,
@@ -57,6 +67,9 @@ pub struct ComposeModalState {
     pub attachments: Vec<OutgoingAttachment>,
     pub attachment_paths: Vec<String>,
     pub status: Option<(bool, String)>,
+    pub pending_focus: Option<ComposeFocusTarget>,
+    pub focused_field: Option<ComposeFocusTarget>,
+    pub show_shortcuts_help: bool,
 }
 
 impl ComposeModalState {
@@ -88,6 +101,43 @@ impl ComposeModalState {
             attachments: Vec::new(),
             attachment_paths: Vec::new(),
             status: None,
+            pending_focus: Some(ComposeFocusTarget::To),
+            focused_field: None,
+            show_shortcuts_help: false,
+        }
+    }
+
+    pub fn recommended_initial_focus(&self) -> ComposeFocusTarget {
+        if self.to_addrs.trim().is_empty() {
+            ComposeFocusTarget::To
+        } else if self.subject.trim().is_empty() {
+            ComposeFocusTarget::Subject
+        } else {
+            ComposeFocusTarget::Body
+        }
+    }
+
+    pub fn refresh_initial_focus(&mut self) {
+        self.pending_focus = Some(self.recommended_initial_focus());
+    }
+
+    pub fn cycle_signature(&mut self, signatures: &[EmailSignature]) {
+        if signatures.is_empty() {
+            self.apply_signature(None);
+            return;
+        }
+        let next_idx = match self
+            .selected_signature_id
+            .as_deref()
+            .and_then(|id| signatures.iter().position(|s| s.id == id))
+        {
+            None => Some(0),
+            Some(idx) if idx + 1 < signatures.len() => Some(idx + 1),
+            Some(_) => None,
+        };
+        match next_idx {
+            Some(i) => self.apply_signature(Some(&signatures[i])),
+            None => self.apply_signature(None),
         }
     }
 
@@ -167,6 +217,72 @@ impl ComposeModalState {
             RecipientField::To => &self.to_addrs,
             RecipientField::Cc => &self.cc_addrs,
             RecipientField::Bcc => &self.bcc_addrs,
+        }
+    }
+
+    fn active_recipient_focus_target(&self) -> ComposeFocusTarget {
+        match self.active_recipient_field {
+            RecipientField::To => ComposeFocusTarget::To,
+            RecipientField::Cc => ComposeFocusTarget::Cc,
+            RecipientField::Bcc => ComposeFocusTarget::Bcc,
+        }
+    }
+}
+
+fn next_focus_field(
+    current: ComposeFocusTarget,
+    show_cc: bool,
+    show_bcc: bool,
+) -> ComposeFocusTarget {
+    match current {
+        ComposeFocusTarget::To => {
+            if show_cc {
+                ComposeFocusTarget::Cc
+            } else if show_bcc {
+                ComposeFocusTarget::Bcc
+            } else {
+                ComposeFocusTarget::Subject
+            }
+        }
+        ComposeFocusTarget::Cc => {
+            if show_bcc {
+                ComposeFocusTarget::Bcc
+            } else {
+                ComposeFocusTarget::Subject
+            }
+        }
+        ComposeFocusTarget::Bcc => ComposeFocusTarget::Subject,
+        ComposeFocusTarget::Subject | ComposeFocusTarget::Body | ComposeFocusTarget::ContactPicker => {
+            ComposeFocusTarget::Body
+        }
+    }
+}
+
+fn prev_focus_field(
+    current: ComposeFocusTarget,
+    show_cc: bool,
+    show_bcc: bool,
+) -> ComposeFocusTarget {
+    match current {
+        ComposeFocusTarget::Body => ComposeFocusTarget::Subject,
+        ComposeFocusTarget::Subject => {
+            if show_bcc {
+                ComposeFocusTarget::Bcc
+            } else if show_cc {
+                ComposeFocusTarget::Cc
+            } else {
+                ComposeFocusTarget::To
+            }
+        }
+        ComposeFocusTarget::Bcc => {
+            if show_cc {
+                ComposeFocusTarget::Cc
+            } else {
+                ComposeFocusTarget::To
+            }
+        }
+        ComposeFocusTarget::Cc | ComposeFocusTarget::To | ComposeFocusTarget::ContactPicker => {
+            ComposeFocusTarget::To
         }
     }
 }
@@ -541,12 +657,69 @@ pub fn render_compose_modal(
         state.picker_selected_idx = 0;
     }
 
+    let show_cc_row = state.show_cc || !state.cc_addrs.trim().is_empty();
+    let show_bcc_row = state.show_bcc || !state.bcc_addrs.trim().is_empty();
+
     if ui.shortcut_pressed(Shortcut::new(Key::Enter).ctrl())
         || ui.shortcut_pressed(Shortcut::command(Key::Enter))
     {
         if !is_sending {
             return ComposeModalAction::Send;
         }
+    } else if ui.shortcut_pressed(Shortcut::new('s').ctrl())
+        || ui.shortcut_pressed(Shortcut::command('s'))
+    {
+        state.draft_saved_indicator = true;
+        return ComposeModalAction::SaveDraft;
+    } else if ui.take_key(Key::F1)
+        || ui.shortcut_pressed(Shortcut::new('/').ctrl())
+        || ui.shortcut_pressed(Shortcut::command('/'))
+    {
+        state.show_shortcuts_help = !state.show_shortcuts_help;
+    } else if ui.shortcut_pressed(Shortcut::new('t').ctrl().shift())
+        || ui.shortcut_pressed(Shortcut::command('t').shift())
+    {
+        state.show_contact_picker = false;
+        state.active_recipient_field = RecipientField::To;
+        state.pending_focus = Some(ComposeFocusTarget::To);
+    } else if ui.shortcut_pressed(Shortcut::new('c').ctrl().shift())
+        || ui.shortcut_pressed(Shortcut::command('c').shift())
+    {
+        state.show_cc = true;
+        state.show_contact_picker = false;
+        state.active_recipient_field = RecipientField::Cc;
+        state.pending_focus = Some(ComposeFocusTarget::Cc);
+    } else if ui.shortcut_pressed(Shortcut::new('b').ctrl().shift())
+        || ui.shortcut_pressed(Shortcut::command('b').shift())
+    {
+        state.show_bcc = true;
+        state.show_contact_picker = false;
+        state.active_recipient_field = RecipientField::Bcc;
+        state.pending_focus = Some(ComposeFocusTarget::Bcc);
+    } else if ui.shortcut_pressed(Shortcut::new('k').ctrl().shift())
+        || ui.shortcut_pressed(Shortcut::command('k').shift())
+    {
+        state.show_contact_picker = !state.show_contact_picker;
+        if state.show_contact_picker {
+            state.pending_focus = Some(ComposeFocusTarget::ContactPicker);
+        } else {
+            state.pending_focus = Some(state.active_recipient_focus_target());
+        }
+    } else if ui.shortcut_pressed(Shortcut::new('a').ctrl().shift())
+        || ui.shortcut_pressed(Shortcut::command('a').shift())
+    {
+        return ComposeModalAction::PickFiles;
+    } else if ui.shortcut_pressed(Shortcut::new('g').ctrl().shift())
+        || ui.shortcut_pressed(Shortcut::command('g').shift())
+    {
+        state.cycle_signature(signatures);
+    } else if ui.shortcut_pressed(Shortcut::new('d').ctrl().shift())
+        || ui.shortcut_pressed(Shortcut::command('d').shift())
+    {
+        return ComposeModalAction::Discard;
+    } else if state.show_shortcuts_help && ui.take_key(Key::Escape) {
+        state.show_shortcuts_help = false;
+        return ComposeModalAction::None;
     } else if state.show_contact_picker {
         if ui.take_key(Key::Down) {
             state.picker_selected_idx =
@@ -562,6 +735,7 @@ pub fn render_compose_modal(
             }
         } else if ui.take_key(Key::Escape) {
             state.show_contact_picker = false;
+            state.pending_focus = Some(state.active_recipient_focus_target());
             return ComposeModalAction::None;
         }
     } else if !autocomplete_matches.is_empty() {
@@ -595,11 +769,18 @@ pub fn render_compose_modal(
             return ComposeModalAction::None;
         }
         return ComposeModalAction::Close;
+    } else if let Some(cur_focus) = state.focused_field {
+        if ui.shortcut_pressed(Shortcut::new(Key::Tab).shift()) {
+            let _ = ui.take_key(Key::Tab);
+            state.pending_focus = Some(prev_focus_field(cur_focus, show_cc_row, show_bcc_row));
+        } else if cur_focus != ComposeFocusTarget::Body && ui.take_key(Key::Tab) {
+            state.pending_focus = Some(next_focus_field(cur_focus, show_cc_row, show_bcc_row));
+        }
     }
 
     let (win_w, win_h) = ui.window_size();
     let modal_w = 760.0_f32.min(win_w - 48.0).max(480.0);
-    let modal_h = 620.0_f32.min(win_h - 48.0).max(440.0);
+    let modal_h = 680.0_f32.min(win_h - 48.0).max(440.0);
 
     let from_display = if account_display_name.trim().is_empty() {
         account_email.to_string()
@@ -607,8 +788,6 @@ pub fn render_compose_modal(
         format!("{} <{}>", account_display_name.trim(), account_email)
     };
 
-    let show_cc_row = state.show_cc || !state.cc_addrs.trim().is_empty();
-    let show_bcc_row = state.show_bcc || !state.bcc_addrs.trim().is_empty();
     let has_error = matches!(state.status, Some((true, _)));
 
     let mut remove_att_idx: Option<usize> = None;
@@ -724,6 +903,51 @@ pub fn render_compose_modal(
                             Some((true, _)) => {}
                         }
 
+                        let ((), shortcuts_pill_resp) = ui
+                            .container(
+                                Style::row()
+                                    .h(26.0)
+                                    .rounded(RADIUS_FULL)
+                                    .bg(if state.show_shortcuts_help {
+                                        t.primary_tint
+                                    } else {
+                                        t.glass_pill
+                                    })
+                                    .border(
+                                        1.0,
+                                        if state.show_shortcuts_help {
+                                            t.card_selected_border
+                                        } else {
+                                            t.glass_border_subtle
+                                        },
+                                    )
+                                    .px(SM)
+                                    .gap(4.0)
+                                    .items_center(),
+                            )
+                            .children_with_response(|ui| {
+                                ui.text("?")
+                                    .text_size(11.0)
+                                    .font_semibold()
+                                    .text_color(if state.show_shortcuts_help {
+                                        t.on_primary_tint
+                                    } else {
+                                        t.on_surface_muted
+                                    });
+                                ui.text(i18n::compose_shortcuts_btn(lang))
+                                    .text_size(11.0)
+                                    .font_medium()
+                                    .text_color(if state.show_shortcuts_help {
+                                        t.on_primary_tint
+                                    } else {
+                                        t.on_surface_muted
+                                    });
+                            });
+                        ui.tooltip(&shortcuts_pill_resp, i18n::compose_shortcuts_tip(lang));
+                        if shortcuts_pill_resp.clicked() {
+                            state.show_shortcuts_help = !state.show_shortcuts_help;
+                        }
+
                         ui.container(
                             Style::row()
                                 .size(28.0, 28.0)
@@ -751,7 +975,13 @@ pub fn render_compose_modal(
 
                 glass_divider(ui, t);
 
+                if state.show_shortcuts_help {
+                    render_compose_shortcuts_strip(ui, t, lang, state);
+                    glass_divider(ui, t);
+                }
+
                 // Main content stack
+                let shortcuts_h = if state.show_shortcuts_help { 176.0 } else { 0.0 };
                 let error_h = if has_error { 44.0 } else { 0.0 };
                 let fields_card_h = 78.0
                     + if show_cc_row { 39.0 } else { 0.0 }
@@ -771,6 +1001,7 @@ pub fn render_compose_modal(
                 let body_h = (modal_h
                     - 54.0
                     - 60.0
+                    - shortcuts_h
                     - error_h
                     - fields_card_h
                     - autocomplete_h
@@ -778,7 +1009,7 @@ pub fn render_compose_modal(
                     - att_strip_h
                     - sig_menu_h
                     - 44.0)
-                    .max(110.0);
+                    .max(96.0);
 
                 ui.container(
                     Style::column()
@@ -839,7 +1070,15 @@ pub fn render_compose_modal(
                                     .text_input(&mut state.to_addrs)
                                     .unframed()
                                     .w_fill()
-                                    .placeholder(i18n::compose_to_placeholder(lang));
+                                    .placeholder(i18n::compose_to_placeholder(lang))
+                                    .response();
+                                if state.pending_focus == Some(ComposeFocusTarget::To) {
+                                    ui.focus(&to_resp);
+                                    state.pending_focus = None;
+                                }
+                                if to_resp.focused() {
+                                    state.focused_field = Some(ComposeFocusTarget::To);
+                                }
                                 if to_resp.clicked() || state.to_addrs != prev_to {
                                     state.active_recipient_field = RecipientField::To;
                                 }
@@ -856,9 +1095,17 @@ pub fn render_compose_modal(
                                     contacts_btn.ghost().clicked()
                                 } {
                                     state.show_contact_picker = !state.show_contact_picker;
+                                    if state.show_contact_picker {
+                                        state.pending_focus = Some(ComposeFocusTarget::ContactPicker);
+                                    } else {
+                                        state.pending_focus = Some(state.active_recipient_focus_target());
+                                    }
                                 }
 
-                                let cc_btn = ui.button("Cc").small();
+                                let cc_btn = ui
+                                    .button("Cc")
+                                    .small()
+                                    .tooltip(i18n::compose_cc_tip(lang));
                                 if if show_cc_row {
                                     cc_btn.outline().clicked()
                                 } else {
@@ -867,10 +1114,14 @@ pub fn render_compose_modal(
                                     state.show_cc = !state.show_cc;
                                     if state.show_cc {
                                         state.active_recipient_field = RecipientField::Cc;
+                                        state.pending_focus = Some(ComposeFocusTarget::Cc);
                                     }
                                 }
 
-                                let bcc_btn = ui.button("Bcc").small();
+                                let bcc_btn = ui
+                                    .button("Bcc")
+                                    .small()
+                                    .tooltip(i18n::compose_bcc_tip(lang));
                                 if if show_bcc_row {
                                     bcc_btn.outline().clicked()
                                 } else {
@@ -879,6 +1130,7 @@ pub fn render_compose_modal(
                                     state.show_bcc = !state.show_bcc;
                                     if state.show_bcc {
                                         state.active_recipient_field = RecipientField::Bcc;
+                                        state.pending_focus = Some(ComposeFocusTarget::Bcc);
                                     }
                                 }
                             });
@@ -901,7 +1153,15 @@ pub fn render_compose_modal(
                                     .text_input(&mut state.cc_addrs)
                                     .unframed()
                                     .w_fill()
-                                    .placeholder(i18n::compose_to_placeholder(lang));
+                                    .placeholder(i18n::compose_to_placeholder(lang))
+                                    .response();
+                                if state.pending_focus == Some(ComposeFocusTarget::Cc) {
+                                    ui.focus(&cc_resp);
+                                    state.pending_focus = None;
+                                }
+                                if cc_resp.focused() {
+                                    state.focused_field = Some(ComposeFocusTarget::Cc);
+                                }
                                 if cc_resp.clicked() || state.cc_addrs != prev_cc {
                                     state.active_recipient_field = RecipientField::Cc;
                                 }
@@ -925,7 +1185,15 @@ pub fn render_compose_modal(
                                     .text_input(&mut state.bcc_addrs)
                                     .unframed()
                                     .w_fill()
-                                    .placeholder(i18n::compose_to_placeholder(lang));
+                                    .placeholder(i18n::compose_to_placeholder(lang))
+                                    .response();
+                                if state.pending_focus == Some(ComposeFocusTarget::Bcc) {
+                                    ui.focus(&bcc_resp);
+                                    state.pending_focus = None;
+                                }
+                                if bcc_resp.focused() {
+                                    state.focused_field = Some(ComposeFocusTarget::Bcc);
+                                }
                                 if bcc_resp.clicked() || state.bcc_addrs != prev_bcc {
                                     state.active_recipient_field = RecipientField::Bcc;
                                 }
@@ -945,10 +1213,19 @@ pub fn render_compose_modal(
                         )
                         .children(|ui| {
                             field_label(ui, t, i18n::compose_subject_label(lang));
-                            ui.text_input(&mut state.subject)
+                            let subject_resp = ui
+                                .text_input(&mut state.subject)
                                 .unframed()
                                 .w_fill()
-                                .placeholder(i18n::compose_subject_placeholder(lang));
+                                .placeholder(i18n::compose_subject_placeholder(lang))
+                                .response();
+                            if state.pending_focus == Some(ComposeFocusTarget::Subject) {
+                                ui.focus(&subject_resp);
+                                state.pending_focus = None;
+                            }
+                            if subject_resp.focused() {
+                                state.focused_field = Some(ComposeFocusTarget::Subject);
+                            }
                         });
                     });
 
@@ -1127,7 +1404,7 @@ pub fn render_compose_modal(
                         .and_then(|id| signatures.iter().find(|s| s.id == id && s.is_rich()));
                     let mut extra_h = 0.0_f32;
                     if active_rich_sig.is_some() {
-                        extra_h += 126.0;
+                        extra_h += 146.0;
                     }
                     if !autocomplete_matches.is_empty() {
                         extra_h += (autocomplete_matches.len() as f32 * 34.0 + 16.0).min(120.0);
@@ -1135,7 +1412,7 @@ pub fn render_compose_modal(
                     if state.show_contact_picker {
                         extra_h += 176.0;
                     }
-                    let effective_body_h = (body_h - extra_h).max(76.0);
+                    let effective_body_h = (body_h - extra_h).max(68.0);
                     ui.container(
                         Style::column()
                             .w_fill()
@@ -1152,12 +1429,21 @@ pub fn render_compose_modal(
                             .w_fill()
                             .h_fill()
                             .children(|ui| {
-                                ui.textarea(&mut state.body)
+                                let body_resp = ui
+                                    .textarea(&mut state.body)
                                     .unframed()
                                     .multiline(12)
                                     .max_rows(30)
                                     .w_fill()
-                                    .placeholder(i18n::compose_body_placeholder(lang));
+                                    .placeholder(i18n::compose_body_placeholder(lang))
+                                    .response();
+                                if state.pending_focus == Some(ComposeFocusTarget::Body) {
+                                    ui.focus(&body_resp);
+                                    state.pending_focus = None;
+                                }
+                                if body_resp.focused() {
+                                    state.focused_field = Some(ComposeFocusTarget::Body);
+                                }
                             });
                     });
 
@@ -1268,6 +1554,7 @@ pub fn render_compose_modal(
                                     });
                                 }
                             });
+                        ui.tooltip(&attach_resp, i18n::compose_attach_tip(lang));
                         if attach_resp.clicked() {
                             action = ComposeModalAction::PickFiles;
                         }
@@ -1306,6 +1593,7 @@ pub fn render_compose_modal(
                                     .size(12)
                                     .text_color(t.on_surface_muted);
                             });
+                        ui.tooltip(&sig_resp, i18n::compose_signature_tip(lang));
                         if sig_resp.clicked() {
                             state.show_signature_menu = !state.show_signature_menu;
                         }
@@ -1331,6 +1619,7 @@ pub fn render_compose_modal(
                                     .font_medium()
                                     .text_color(t.danger_text);
                             });
+                        ui.tooltip(&discard_resp, i18n::compose_discard_tip(lang));
                         if discard_resp.clicked() {
                             action = ComposeModalAction::Discard;
                         }
@@ -1367,6 +1656,7 @@ pub fn render_compose_modal(
                                     });
                                 }
                             });
+                        ui.tooltip(&draft_resp, i18n::compose_save_draft_tip(lang));
                         if draft_resp.clicked() {
                             state.draft_saved_indicator = true;
                             action = ComposeModalAction::SaveDraft;
@@ -1474,10 +1764,19 @@ fn render_quick_contact_picker(
                         .size(12.0)
                         .text_color(t.on_surface_muted);
                     ui.key("compose_picker_search", |ui| {
-                        ui.text_input(&mut state.contact_picker_query)
+                        let picker_resp = ui
+                            .text_input(&mut state.contact_picker_query)
                             .unframed()
                             .w_fill()
-                            .placeholder(i18n::compose_picker_placeholder(lang));
+                            .placeholder(i18n::compose_picker_placeholder(lang))
+                            .response();
+                        if state.pending_focus == Some(ComposeFocusTarget::ContactPicker) {
+                            ui.focus(&picker_resp);
+                            state.pending_focus = None;
+                        }
+                        if picker_resp.focused() {
+                            state.focused_field = Some(ComposeFocusTarget::ContactPicker);
+                        }
                     });
                 });
 
@@ -1491,6 +1790,7 @@ fn render_quick_contact_picker(
                     .clicked()
                 {
                     state.show_contact_picker = false;
+                    state.pending_focus = Some(state.active_recipient_focus_target());
                 }
             });
 
@@ -1672,6 +1972,82 @@ fn render_signature_selector_panel(
     });
 }
 
+fn render_compose_shortcuts_strip(
+    ui: &mut Ui<'_>,
+    t: Theme,
+    lang: Lang,
+    state: &mut ComposeModalState,
+) {
+    let rows = i18n::compose_shortcut_rows(lang);
+    let mid = rows.len().div_ceil(2);
+    ui.container(
+        Style::column()
+            .w_fill()
+            .bg(t.modal_sidebar)
+            .px(LG)
+            .py(SM)
+            .gap(6.0),
+    )
+    .children(|ui| {
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                ui.text(i18n::compose_shortcuts_title(lang))
+                    .text_size(11.0)
+                    .font_semibold()
+                    .text_color(t.on_surface);
+
+                if ui
+                    .button("")
+                    .icon(IconName::Close)
+                    .icon_only()
+                    .tooltip(i18n::compose_close_tip(lang))
+                    .ghost()
+                    .small()
+                    .clicked()
+                {
+                    state.show_shortcuts_help = false;
+                }
+            });
+
+        ui.row().w_fill().gap(LG).items_start().children(|ui| {
+            for col in [&rows[..mid], &rows[mid..]] {
+                ui.column().w_fill().gap(4.0).children(|ui| {
+                    for (keys, desc) in col {
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(SM)
+                            .children(|ui| {
+                                ui.text(*desc)
+                                    .text_size(11.0)
+                                    .text_color(t.on_surface_muted);
+                                ui.container(
+                                    Style::row()
+                                        .bg(t.glass_pill)
+                                        .border(1.0, t.glass_border_subtle)
+                                        .rounded(RADIUS_SM)
+                                        .px(6.0)
+                                        .py(1.0),
+                                )
+                                .children(|ui| {
+                                    ui.text(*keys)
+                                        .text_size(10.0)
+                                        .mono()
+                                        .font_semibold()
+                                        .text_color(t.on_surface);
+                                });
+                            });
+                    }
+                });
+            }
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1825,5 +2201,52 @@ mod tests {
         assert_eq!(state.body, "Hello");
         assert_eq!(state.selected_signature_id.as_deref(), Some("s2"));
         assert!(state.applied_signature_text.is_none());
+    }
+
+    #[test]
+    fn smart_initial_pending_focus_selects_first_empty_field() {
+        let mut state = ComposeModalState::new("acc1".into());
+        assert_eq!(state.pending_focus, Some(ComposeFocusTarget::To));
+        assert_eq!(state.recommended_initial_focus(), ComposeFocusTarget::To);
+
+        state.to_addrs = "alice@example.com".into();
+        state.refresh_initial_focus();
+        assert_eq!(state.pending_focus, Some(ComposeFocusTarget::Subject));
+
+        state.subject = "Quarterly Sync".into();
+        state.refresh_initial_focus();
+        assert_eq!(state.pending_focus, Some(ComposeFocusTarget::Body));
+    }
+
+    #[test]
+    fn cycle_signature_rotates_and_updates_body() {
+        let sig1 = EmailSignature {
+            id: "s1".into(),
+            name: "First".into(),
+            body: "Cheers,\nAlice".into(),
+            ..Default::default()
+        };
+        let sig2 = EmailSignature {
+            id: "s2".into(),
+            name: "Second".into(),
+            body: "Best,\nAlice Corp".into(),
+            ..Default::default()
+        };
+        let sigs = vec![sig1, sig2];
+
+        let mut state = ComposeModalState::new("acc1".into());
+        state.body = "Hello".into();
+
+        state.cycle_signature(&sigs);
+        assert_eq!(state.selected_signature_id.as_deref(), Some("s1"));
+        assert_eq!(state.body, "Hello\n\n-- \nCheers,\nAlice");
+
+        state.cycle_signature(&sigs);
+        assert_eq!(state.selected_signature_id.as_deref(), Some("s2"));
+        assert_eq!(state.body, "Hello\n\n-- \nBest,\nAlice Corp");
+
+        state.cycle_signature(&sigs);
+        assert!(state.selected_signature_id.is_none());
+        assert_eq!(state.body, "Hello");
     }
 }
