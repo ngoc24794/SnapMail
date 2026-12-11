@@ -4460,61 +4460,51 @@ fn render_general_tab(ui: &mut Ui, state: &mut SettingsModalState, ctx: &Setting
                     render_shortcut_row(
                         ui,
                         t,
-                        "Ctrl+S",
-                        if is_vi {
-                            "Lưu nháp ngay khi đang soạn"
-                        } else {
-                            "Save draft in composer"
-                        },
-                    );
-                    render_shortcut_row(
-                        ui,
-                        t,
-                        "Ctrl+Shift+K",
-                        if is_vi {
-                            "Mở / đóng sổ Danh bạ khi soạn thư"
-                        } else {
-                            "Toggle Contacts picker in composer"
-                        },
-                    );
-                    render_shortcut_row(
-                        ui,
-                        t,
-                        "Ctrl+Shift+C / B",
-                        if is_vi {
-                            "Mở & trỏ nhanh vào trường Cc / Bcc"
-                        } else {
-                            "Show & focus Cc / Bcc field"
-                        },
-                    );
-                    render_shortcut_row(
-                        ui,
-                        t,
-                        "Ctrl+Shift+A / G",
-                        if is_vi {
-                            "Đính kèm tệp / Đổi nhanh chữ ký"
-                        } else {
-                            "Attach files / Cycle signature"
-                        },
-                    );
-                    render_shortcut_row(
-                        ui,
-                        t,
-                        "F1 / Ctrl+/",
-                        if is_vi {
-                            "Mở bảng phím tắt trong cửa sổ soạn thư"
-                        } else {
-                            "Toggle compose shortcuts cheat-sheet"
-                        },
-                    );
-                    render_shortcut_row(
-                        ui,
-                        t,
                         "Esc",
                         if is_vi {
-                            "Đóng cửa sổ nổi / hủy"
+                            "Chuyển Normal mode (soạn thư) / Đóng cửa sổ"
                         } else {
-                            "Close modal or dismiss"
+                            "Enter Normal mode (composer) / Close modal"
+                        },
+                    );
+                    render_shortcut_row(
+                        ui,
+                        t,
+                        "t / c / b / s / i",
+                        if is_vi {
+                            "Normal mode: Nhảy tới Đến / Cc / Bcc / Tiêu đề / Nội dung"
+                        } else {
+                            "Normal mode: Jump to To / Cc / Bcc / Subject / Body"
+                        },
+                    );
+                    render_shortcut_row(
+                        ui,
+                        t,
+                        "j / k + Enter",
+                        if is_vi {
+                            "Normal mode: Di chuyển giữa các trường & sửa"
+                        } else {
+                            "Normal mode: Step between fields & edit"
+                        },
+                    );
+                    render_shortcut_row(
+                        ui,
+                        t,
+                        "p / a / g / w / dd",
+                        if is_vi {
+                            "Normal mode: Danh bạ / Đính kèm / Chữ ký / Lưu nháp / Hủy nháp"
+                        } else {
+                            "Normal mode: Contacts / Attach / Signature / Save / Discard"
+                        },
+                    );
+                    render_shortcut_row(
+                        ui,
+                        t,
+                        "? / F1 / q",
+                        if is_vi {
+                            "Mở bảng phím tắt / Đóng cửa sổ soạn thư"
+                        } else {
+                            "Toggle shortcuts cheat-sheet / Close composer"
                         },
                     );
                 });

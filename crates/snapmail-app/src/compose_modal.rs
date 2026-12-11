@@ -39,6 +39,13 @@ pub enum ComposeFocusTarget {
     ContactPicker,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ComposeVimMode {
+    #[default]
+    Insert,
+    Normal,
+}
+
 #[derive(Debug, Clone)]
 pub struct ComposeModalState {
     pub draft_id: Option<String>,
@@ -70,6 +77,10 @@ pub struct ComposeModalState {
     pub pending_focus: Option<ComposeFocusTarget>,
     pub focused_field: Option<ComposeFocusTarget>,
     pub show_shortcuts_help: bool,
+    pub vim_mode: ComposeVimMode,
+    pub normal_selected_field: ComposeFocusTarget,
+    pub pending_discard_at: Option<std::time::Instant>,
+    pub pending_blur: bool,
 }
 
 impl ComposeModalState {
@@ -104,6 +115,10 @@ impl ComposeModalState {
             pending_focus: Some(ComposeFocusTarget::To),
             focused_field: None,
             show_shortcuts_help: false,
+            vim_mode: ComposeVimMode::Insert,
+            normal_selected_field: ComposeFocusTarget::To,
+            pending_discard_at: None,
+            pending_blur: false,
         }
     }
 
@@ -118,7 +133,97 @@ impl ComposeModalState {
     }
 
     pub fn refresh_initial_focus(&mut self) {
-        self.pending_focus = Some(self.recommended_initial_focus());
+        let target = self.recommended_initial_focus();
+        self.pending_focus = Some(target);
+        self.normal_selected_field = target;
+        self.vim_mode = ComposeVimMode::Insert;
+        self.pending_blur = false;
+    }
+
+    pub fn enter_normal_mode(&mut self) {
+        if let Some(focused) = self.focused_field {
+            if focused != ComposeFocusTarget::ContactPicker {
+                self.normal_selected_field = focused;
+            }
+        }
+        self.vim_mode = ComposeVimMode::Normal;
+        self.pending_blur = true;
+        self.pending_focus = None;
+        self.pending_discard_at = None;
+    }
+
+    pub fn enter_insert_mode(&mut self, target: ComposeFocusTarget) {
+        self.vim_mode = ComposeVimMode::Insert;
+        match target {
+            ComposeFocusTarget::To => {
+                self.active_recipient_field = RecipientField::To;
+                self.normal_selected_field = ComposeFocusTarget::To;
+                self.show_contact_picker = false;
+            }
+            ComposeFocusTarget::Cc => {
+                self.show_cc = true;
+                self.active_recipient_field = RecipientField::Cc;
+                self.normal_selected_field = ComposeFocusTarget::Cc;
+                self.show_contact_picker = false;
+            }
+            ComposeFocusTarget::Bcc => {
+                self.show_bcc = true;
+                self.active_recipient_field = RecipientField::Bcc;
+                self.normal_selected_field = ComposeFocusTarget::Bcc;
+                self.show_contact_picker = false;
+            }
+            ComposeFocusTarget::Subject | ComposeFocusTarget::Body => {
+                self.normal_selected_field = target;
+                self.show_contact_picker = false;
+            }
+            ComposeFocusTarget::ContactPicker => {
+                self.show_contact_picker = true;
+            }
+        }
+        self.pending_focus = Some(target);
+        self.pending_blur = false;
+        self.pending_discard_at = None;
+    }
+
+    pub fn step_normal_selection(&mut self, delta: i32, show_cc: bool, show_bcc: bool) {
+        let mut fields = vec![ComposeFocusTarget::To];
+        if show_cc {
+            fields.push(ComposeFocusTarget::Cc);
+        }
+        if show_bcc {
+            fields.push(ComposeFocusTarget::Bcc);
+        }
+        fields.push(ComposeFocusTarget::Subject);
+        fields.push(ComposeFocusTarget::Body);
+
+        let cur_idx = fields
+            .iter()
+            .position(|&f| f == self.normal_selected_field)
+            .unwrap_or(0);
+        let next_idx = if delta > 0 {
+            (cur_idx + 1).min(fields.len() - 1)
+        } else if delta < 0 {
+            cur_idx.saturating_sub(1)
+        } else {
+            cur_idx
+        };
+        self.normal_selected_field = fields[next_idx];
+    }
+
+    pub fn is_pending_discard(&self, now: std::time::Instant) -> bool {
+        self.pending_discard_at
+            .map(|t| now.duration_since(t) <= std::time::Duration::from_millis(1200))
+            .unwrap_or(false)
+    }
+
+    pub fn handle_normal_discard_key(&mut self, now: std::time::Instant) -> bool {
+        if self.is_pending_discard(now) {
+            self.pending_discard_at = None;
+            true
+        } else {
+            self.pending_discard_at = Some(now);
+            false
+        }
     }
 
     pub fn cycle_signature(&mut self, signatures: &[EmailSignature]) {
@@ -660,6 +765,17 @@ pub fn render_compose_modal(
     let show_cc_row = state.show_cc || !state.cc_addrs.trim().is_empty();
     let show_bcc_row = state.show_bcc || !state.bcc_addrs.trim().is_empty();
 
+    let mut just_blurred = false;
+    if state.pending_blur {
+        ui.clear_focus();
+        state.pending_blur = false;
+        state.focused_field = None;
+        just_blurred = true;
+    }
+    if state.vim_mode == ComposeVimMode::Normal && state.pending_focus.is_none() {
+        ui.clear_focus();
+    }
+
     if ui.shortcut_pressed(Shortcut::new(Key::Enter).ctrl())
         || ui.shortcut_pressed(Shortcut::command(Key::Enter))
     {
@@ -671,55 +787,70 @@ pub fn render_compose_modal(
     {
         state.draft_saved_indicator = true;
         return ComposeModalAction::SaveDraft;
-    } else if ui.take_key(Key::F1)
-        || ui.shortcut_pressed(Shortcut::new('/').ctrl())
-        || ui.shortcut_pressed(Shortcut::command('/'))
-    {
+    } else if ui.take_key(Key::F1) {
         state.show_shortcuts_help = !state.show_shortcuts_help;
-    } else if ui.shortcut_pressed(Shortcut::new('t').ctrl().shift())
-        || ui.shortcut_pressed(Shortcut::command('t').shift())
-    {
-        state.show_contact_picker = false;
-        state.active_recipient_field = RecipientField::To;
-        state.pending_focus = Some(ComposeFocusTarget::To);
-    } else if ui.shortcut_pressed(Shortcut::new('c').ctrl().shift())
-        || ui.shortcut_pressed(Shortcut::command('c').shift())
-    {
-        state.show_cc = true;
-        state.show_contact_picker = false;
-        state.active_recipient_field = RecipientField::Cc;
-        state.pending_focus = Some(ComposeFocusTarget::Cc);
-    } else if ui.shortcut_pressed(Shortcut::new('b').ctrl().shift())
-        || ui.shortcut_pressed(Shortcut::command('b').shift())
-    {
-        state.show_bcc = true;
-        state.show_contact_picker = false;
-        state.active_recipient_field = RecipientField::Bcc;
-        state.pending_focus = Some(ComposeFocusTarget::Bcc);
-    } else if ui.shortcut_pressed(Shortcut::new('k').ctrl().shift())
-        || ui.shortcut_pressed(Shortcut::command('k').shift())
-    {
-        state.show_contact_picker = !state.show_contact_picker;
-        if state.show_contact_picker {
-            state.pending_focus = Some(ComposeFocusTarget::ContactPicker);
+    } else if state.vim_mode == ComposeVimMode::Normal {
+        let now = std::time::Instant::now();
+        if ui.shortcut_pressed(Shortcut::new('d')) {
+            if state.handle_normal_discard_key(now) {
+                return ComposeModalAction::Discard;
+            }
         } else {
-            state.pending_focus = Some(state.active_recipient_focus_target());
+            let mut handled_other = true;
+            if ui.shortcut_pressed(Shortcut::new('t')) {
+                state.enter_insert_mode(ComposeFocusTarget::To);
+            } else if ui.shortcut_pressed(Shortcut::new('c')) {
+                state.enter_insert_mode(ComposeFocusTarget::Cc);
+            } else if ui.shortcut_pressed(Shortcut::new('b')) {
+                state.enter_insert_mode(ComposeFocusTarget::Bcc);
+            } else if ui.shortcut_pressed(Shortcut::new('s')) {
+                state.enter_insert_mode(ComposeFocusTarget::Subject);
+            } else if ui.shortcut_pressed(Shortcut::new('i'))
+                || ui.shortcut_pressed(Shortcut::new('o'))
+            {
+                state.enter_insert_mode(ComposeFocusTarget::Body);
+            } else if ui.shortcut_pressed(Shortcut::new('j')) || ui.take_key(Key::Down) {
+                state.step_normal_selection(1, show_cc_row, show_bcc_row);
+            } else if ui.shortcut_pressed(Shortcut::new('k')) || ui.take_key(Key::Up) {
+                state.step_normal_selection(-1, show_cc_row, show_bcc_row);
+            } else if ui.take_key(Key::Enter) {
+                let target = state.normal_selected_field;
+                state.enter_insert_mode(target);
+            } else if ui.shortcut_pressed(Shortcut::new('p'))
+                || ui.shortcut_pressed(Shortcut::new('@'))
+            {
+                state.enter_insert_mode(ComposeFocusTarget::ContactPicker);
+            } else if ui.shortcut_pressed(Shortcut::new('a')) {
+                state.pending_discard_at = None;
+                return ComposeModalAction::PickFiles;
+            } else if ui.shortcut_pressed(Shortcut::new('g')) {
+                state.cycle_signature(signatures);
+            } else if ui.shortcut_pressed(Shortcut::new('w')) {
+                state.pending_discard_at = None;
+                state.draft_saved_indicator = true;
+                return ComposeModalAction::SaveDraft;
+            } else if ui.shortcut_pressed(Shortcut::new('?')) {
+                state.show_shortcuts_help = !state.show_shortcuts_help;
+            } else if ui.shortcut_pressed(Shortcut::new('q')) || ui.take_key(Key::Escape) {
+                state.pending_discard_at = None;
+                if state.show_shortcuts_help {
+                    state.show_shortcuts_help = false;
+                    return ComposeModalAction::None;
+                }
+                if state.show_signature_menu {
+                    state.show_signature_menu = false;
+                    return ComposeModalAction::None;
+                }
+                return ComposeModalAction::Close;
+            } else {
+                handled_other = false;
+            }
+            if handled_other {
+                state.pending_discard_at = None;
+            } else if state.pending_discard_at.is_some() && !state.is_pending_discard(now) {
+                state.pending_discard_at = None;
+            }
         }
-    } else if ui.shortcut_pressed(Shortcut::new('a').ctrl().shift())
-        || ui.shortcut_pressed(Shortcut::command('a').shift())
-    {
-        return ComposeModalAction::PickFiles;
-    } else if ui.shortcut_pressed(Shortcut::new('g').ctrl().shift())
-        || ui.shortcut_pressed(Shortcut::command('g').shift())
-    {
-        state.cycle_signature(signatures);
-    } else if ui.shortcut_pressed(Shortcut::new('d').ctrl().shift())
-        || ui.shortcut_pressed(Shortcut::command('d').shift())
-    {
-        return ComposeModalAction::Discard;
-    } else if state.show_shortcuts_help && ui.take_key(Key::Escape) {
-        state.show_shortcuts_help = false;
-        return ComposeModalAction::None;
     } else if state.show_contact_picker {
         if ui.take_key(Key::Down) {
             state.picker_selected_idx =
@@ -733,9 +864,12 @@ pub fn render_compose_modal(
                 state.contact_picker_query.clear();
                 state.picker_selected_idx = 0;
             }
-        } else if ui.take_key(Key::Escape) {
+        } else if ui.take_key(Key::Escape)
+            || ui.shortcut_pressed(Shortcut::new('[').ctrl())
+        {
             state.show_contact_picker = false;
-            state.pending_focus = Some(state.active_recipient_focus_target());
+            state.enter_normal_mode();
+            ui.clear_focus();
             return ComposeModalAction::None;
         }
     } else if !autocomplete_matches.is_empty() {
@@ -759,16 +893,25 @@ pub fn render_compose_modal(
                 insert_contact_into_recipient_field(state, contact, true);
                 state.autocomplete_selected_idx = 0;
             }
-        } else if ui.take_key(Key::Escape) {
+        } else if ui.take_key(Key::Escape)
+            || ui.shortcut_pressed(Shortcut::new('[').ctrl())
+        {
             state.autocomplete_dismissed_token = Some(active_token.clone());
             return ComposeModalAction::None;
         }
-    } else if ui.take_key(Key::Escape) {
+    } else if ui.take_key(Key::Escape) || ui.shortcut_pressed(Shortcut::new('[').ctrl()) {
+        if state.show_shortcuts_help {
+            state.show_shortcuts_help = false;
+            return ComposeModalAction::None;
+        }
         if state.show_signature_menu {
             state.show_signature_menu = false;
             return ComposeModalAction::None;
         }
-        return ComposeModalAction::Close;
+        state.enter_normal_mode();
+        just_blurred = true;
+        ui.clear_focus();
+        state.focused_field = None;
     } else if let Some(cur_focus) = state.focused_field {
         if ui.shortcut_pressed(Shortcut::new(Key::Tab).shift()) {
             let _ = ui.take_key(Key::Tab);
@@ -901,6 +1044,53 @@ pub fn render_compose_modal(
                                     .text_color(t.on_surface_muted);
                             }
                             Some((true, _)) => {}
+                        }
+
+                        // Vim Mode Badge (INSERT / NORMAL / NORMAL · d-)
+                        let is_normal = state.vim_mode == ComposeVimMode::Normal;
+                        let pending_dd =
+                            is_normal && state.is_pending_discard(std::time::Instant::now());
+                        let mode_label = if pending_dd {
+                            "NORMAL · d-"
+                        } else if is_normal {
+                            "NORMAL"
+                        } else {
+                            "INSERT"
+                        };
+                        let (mode_bg, mode_border, mode_fg) = if is_normal {
+                            (
+                                t.modal_card_bg.mix(t.danger_text, if t.is_dark { 0.24 } else { 0.14 }),
+                                t.danger_text,
+                                t.danger_text,
+                            )
+                        } else {
+                            (t.primary_tint, t.card_selected_border, t.on_primary_tint)
+                        };
+                        let ((), mode_pill_resp) = ui
+                            .container(
+                                Style::row()
+                                    .h(24.0)
+                                    .rounded(RADIUS_FULL)
+                                    .bg(mode_bg)
+                                    .border(1.0, mode_border)
+                                    .px(SM)
+                                    .items_center(),
+                            )
+                            .children_with_response(|ui| {
+                                ui.text(mode_label)
+                                    .text_size(10.0)
+                                    .mono()
+                                    .font_semibold()
+                                    .text_color(mode_fg);
+                            });
+                        ui.tooltip(&mode_pill_resp, i18n::compose_vim_mode_tip(lang));
+                        if mode_pill_resp.clicked() {
+                            if is_normal {
+                                let target = state.normal_selected_field;
+                                state.enter_insert_mode(target);
+                            } else {
+                                state.enter_normal_mode();
+                            }
                         }
 
                         let ((), shortcuts_pill_resp) = ui
@@ -1053,11 +1243,14 @@ pub fn render_compose_modal(
                     )
                     .children(|ui| {
                         // To row + Contacts picker button + Cc/Bcc toggles
+                        let to_normal_sel = state.vim_mode == ComposeVimMode::Normal
+                            && state.normal_selected_field == ComposeFocusTarget::To;
                         ui.container(
                             Style::row()
                                 .w_fill()
                                 .h(38.0)
                                 .px(MD)
+                                .when(to_normal_sel, |s| s.bg(t.nav_active_bg))
                                 .items_center()
                                 .justify_between()
                                 .gap(SM),
@@ -1076,8 +1269,10 @@ pub fn render_compose_modal(
                                     ui.focus(&to_resp);
                                     state.pending_focus = None;
                                 }
-                                if to_resp.focused() {
+                                if !just_blurred && to_resp.focused() {
                                     state.focused_field = Some(ComposeFocusTarget::To);
+                                    state.normal_selected_field = ComposeFocusTarget::To;
+                                    state.vim_mode = ComposeVimMode::Insert;
                                 }
                                 if to_resp.clicked() || state.to_addrs != prev_to {
                                     state.active_recipient_field = RecipientField::To;
@@ -1138,11 +1333,14 @@ pub fn render_compose_modal(
 
                         if show_cc_row {
                             glass_divider(ui, t);
+                            let cc_normal_sel = state.vim_mode == ComposeVimMode::Normal
+                                && state.normal_selected_field == ComposeFocusTarget::Cc;
                             ui.container(
                                 Style::row()
                                     .w_fill()
                                     .h(38.0)
                                     .px(MD)
+                                    .when(cc_normal_sel, |s| s.bg(t.nav_active_bg))
                                     .items_center()
                                     .gap(MD),
                             )
@@ -1159,8 +1357,10 @@ pub fn render_compose_modal(
                                     ui.focus(&cc_resp);
                                     state.pending_focus = None;
                                 }
-                                if cc_resp.focused() {
+                                if !just_blurred && cc_resp.focused() {
                                     state.focused_field = Some(ComposeFocusTarget::Cc);
+                                    state.normal_selected_field = ComposeFocusTarget::Cc;
+                                    state.vim_mode = ComposeVimMode::Insert;
                                 }
                                 if cc_resp.clicked() || state.cc_addrs != prev_cc {
                                     state.active_recipient_field = RecipientField::Cc;
@@ -1170,11 +1370,14 @@ pub fn render_compose_modal(
 
                         if show_bcc_row {
                             glass_divider(ui, t);
+                            let bcc_normal_sel = state.vim_mode == ComposeVimMode::Normal
+                                && state.normal_selected_field == ComposeFocusTarget::Bcc;
                             ui.container(
                                 Style::row()
                                     .w_fill()
                                     .h(38.0)
                                     .px(MD)
+                                    .when(bcc_normal_sel, |s| s.bg(t.nav_active_bg))
                                     .items_center()
                                     .gap(MD),
                             )
@@ -1191,8 +1394,10 @@ pub fn render_compose_modal(
                                     ui.focus(&bcc_resp);
                                     state.pending_focus = None;
                                 }
-                                if bcc_resp.focused() {
+                                if !just_blurred && bcc_resp.focused() {
                                     state.focused_field = Some(ComposeFocusTarget::Bcc);
+                                    state.normal_selected_field = ComposeFocusTarget::Bcc;
+                                    state.vim_mode = ComposeVimMode::Insert;
                                 }
                                 if bcc_resp.clicked() || state.bcc_addrs != prev_bcc {
                                     state.active_recipient_field = RecipientField::Bcc;
@@ -1203,11 +1408,14 @@ pub fn render_compose_modal(
                         glass_divider(ui, t);
 
                         // Subject row
+                        let subject_normal_sel = state.vim_mode == ComposeVimMode::Normal
+                            && state.normal_selected_field == ComposeFocusTarget::Subject;
                         ui.container(
                             Style::row()
                                 .w_fill()
                                 .h(38.0)
                                 .px(MD)
+                                .when(subject_normal_sel, |s| s.bg(t.nav_active_bg))
                                 .items_center()
                                 .gap(MD),
                         )
@@ -1223,8 +1431,10 @@ pub fn render_compose_modal(
                                 ui.focus(&subject_resp);
                                 state.pending_focus = None;
                             }
-                            if subject_resp.focused() {
+                            if !just_blurred && subject_resp.focused() {
                                 state.focused_field = Some(ComposeFocusTarget::Subject);
+                                state.normal_selected_field = ComposeFocusTarget::Subject;
+                                state.vim_mode = ComposeVimMode::Insert;
                             }
                         });
                     });
@@ -1413,12 +1623,21 @@ pub fn render_compose_modal(
                         extra_h += 176.0;
                     }
                     let effective_body_h = (body_h - extra_h).max(68.0);
+                    let body_normal_sel = state.vim_mode == ComposeVimMode::Normal
+                        && state.normal_selected_field == ComposeFocusTarget::Body;
                     ui.container(
                         Style::column()
                             .w_fill()
                             .h(effective_body_h)
                             .bg(t.modal_card_bg)
-                            .border(1.0, t.glass_border_subtle)
+                            .border(
+                                1.0,
+                                if body_normal_sel {
+                                    t.card_selected_border
+                                } else {
+                                    t.glass_border_subtle
+                                },
+                            )
                             .rounded(RADIUS_LG)
                             .p(SM)
                             .overflow_hidden(),
@@ -1441,8 +1660,10 @@ pub fn render_compose_modal(
                                     ui.focus(&body_resp);
                                     state.pending_focus = None;
                                 }
-                                if body_resp.focused() {
+                                if !just_blurred && body_resp.focused() {
                                     state.focused_field = Some(ComposeFocusTarget::Body);
+                                    state.normal_selected_field = ComposeFocusTarget::Body;
+                                    state.vim_mode = ComposeVimMode::Insert;
                                 }
                             });
                     });
@@ -1776,6 +1997,7 @@ fn render_quick_contact_picker(
                         }
                         if picker_resp.focused() {
                             state.focused_field = Some(ComposeFocusTarget::ContactPicker);
+                            state.vim_mode = ComposeVimMode::Insert;
                         }
                     });
                 });
@@ -2248,5 +2470,86 @@ mod tests {
         state.cycle_signature(&sigs);
         assert!(state.selected_signature_id.is_none());
         assert_eq!(state.body, "Hello");
+    }
+
+    #[test]
+    fn vim_esc_enters_normal_and_navigation_keys_enter_insert() {
+        let mut state = ComposeModalState::new("acc1".into());
+        assert_eq!(state.vim_mode, ComposeVimMode::Insert);
+
+        state.focused_field = Some(ComposeFocusTarget::Subject);
+        state.enter_normal_mode();
+        assert_eq!(state.vim_mode, ComposeVimMode::Normal);
+        assert!(state.pending_blur);
+        assert!(state.pending_focus.is_none());
+        assert_eq!(state.normal_selected_field, ComposeFocusTarget::Subject);
+
+        state.enter_insert_mode(ComposeFocusTarget::To);
+        assert_eq!(state.vim_mode, ComposeVimMode::Insert);
+        assert_eq!(state.pending_focus, Some(ComposeFocusTarget::To));
+        assert!(!state.pending_blur);
+
+        state.enter_normal_mode();
+        state.enter_insert_mode(ComposeFocusTarget::Cc);
+        assert!(state.show_cc);
+        assert_eq!(state.pending_focus, Some(ComposeFocusTarget::Cc));
+
+        state.enter_normal_mode();
+        state.enter_insert_mode(ComposeFocusTarget::Bcc);
+        assert!(state.show_bcc);
+        assert_eq!(state.pending_focus, Some(ComposeFocusTarget::Bcc));
+
+        state.enter_normal_mode();
+        state.enter_insert_mode(ComposeFocusTarget::Body);
+        assert_eq!(state.pending_focus, Some(ComposeFocusTarget::Body));
+
+        state.enter_normal_mode();
+        state.enter_insert_mode(ComposeFocusTarget::ContactPicker);
+        assert!(state.show_contact_picker);
+        assert_eq!(state.pending_focus, Some(ComposeFocusTarget::ContactPicker));
+    }
+
+    #[test]
+    fn vim_double_d_discards_and_other_key_cancels() {
+        let mut state = ComposeModalState::new("acc1".into());
+        state.enter_normal_mode();
+        let t0 = std::time::Instant::now();
+
+        assert!(!state.handle_normal_discard_key(t0));
+        assert!(state.is_pending_discard(t0));
+
+        // Another key clears pending_discard_at
+        state.pending_discard_at = None;
+        assert!(!state.is_pending_discard(t0));
+
+        // Double 'd' within 1.2s triggers discard
+        assert!(!state.handle_normal_discard_key(t0));
+        assert!(state.handle_normal_discard_key(t0 + std::time::Duration::from_millis(250)));
+        assert!(state.pending_discard_at.is_none());
+    }
+
+    #[test]
+    fn vim_jk_steps_across_visible_fields() {
+        let mut state = ComposeModalState::new("acc1".into());
+        state.enter_normal_mode();
+        state.normal_selected_field = ComposeFocusTarget::To;
+
+        // Without Cc/Bcc: To -> Subject -> Body
+        state.step_normal_selection(1, false, false);
+        assert_eq!(state.normal_selected_field, ComposeFocusTarget::Subject);
+        state.step_normal_selection(1, false, false);
+        assert_eq!(state.normal_selected_field, ComposeFocusTarget::Body);
+        state.step_normal_selection(1, false, false);
+        assert_eq!(state.normal_selected_field, ComposeFocusTarget::Body);
+
+        // With Cc & Bcc stepping up: Body -> Subject -> Bcc -> Cc -> To
+        state.step_normal_selection(-1, true, true);
+        assert_eq!(state.normal_selected_field, ComposeFocusTarget::Subject);
+        state.step_normal_selection(-1, true, true);
+        assert_eq!(state.normal_selected_field, ComposeFocusTarget::Bcc);
+        state.step_normal_selection(-1, true, true);
+        assert_eq!(state.normal_selected_field, ComposeFocusTarget::Cc);
+        state.step_normal_selection(-1, true, true);
+        assert_eq!(state.normal_selected_field, ComposeFocusTarget::To);
     }
 }

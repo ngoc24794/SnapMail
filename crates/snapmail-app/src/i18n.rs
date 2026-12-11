@@ -198,8 +198,8 @@ pub(crate) fn compose_contacts_btn(lang: Lang) -> &'static str {
 pub(crate) fn compose_contacts_tip(lang: Lang) -> &'static str {
     tr(
         lang,
-        "Pick recipients from your Contacts (Ctrl+Shift+K)",
-        "Chọn người nhận từ sổ liên lạc (Ctrl+Shift+K)",
+        "Pick recipients from your Contacts (Esc → p)",
+        "Chọn người nhận từ sổ liên lạc (Esc → p)",
     )
 }
 
@@ -230,8 +230,8 @@ pub(crate) fn compose_signature_none(lang: Lang) -> &'static str {
 pub(crate) fn compose_signature_tip(lang: Lang) -> &'static str {
     tr(
         lang,
-        "Select or cycle signature (Ctrl+Shift+G)",
-        "Chọn hoặc đổi nhanh chữ ký (Ctrl+Shift+G)",
+        "Select or cycle signature (Esc → g)",
+        "Chọn hoặc đổi nhanh chữ ký (Esc → g)",
     )
 }
 
@@ -257,7 +257,11 @@ pub(crate) fn compose_discard_btn(lang: Lang) -> &'static str {
 }
 
 pub(crate) fn compose_ready_label(lang: Lang) -> &'static str {
-    tr(lang, "Draft ready · Esc to close", "Sẵn sàng · Esc để đóng")
+    tr(
+        lang,
+        "Esc: Normal · Esc Esc: Close",
+        "Esc: Normal · Esc 2x: Đóng",
+    )
 }
 
 pub(crate) fn compose_shortcuts_btn(lang: Lang) -> &'static str {
@@ -267,60 +271,68 @@ pub(crate) fn compose_shortcuts_btn(lang: Lang) -> &'static str {
 pub(crate) fn compose_shortcuts_tip(lang: Lang) -> &'static str {
     tr(
         lang,
-        "Keyboard shortcuts (F1 or Ctrl+/)",
-        "Bảng phím tắt soạn thư (F1 hoặc Ctrl+/)",
+        "Keyboard shortcuts (? in Normal / F1)",
+        "Bảng phím tắt (? ở Normal / F1)",
     )
 }
 
 pub(crate) fn compose_shortcuts_title(lang: Lang) -> &'static str {
-    tr(lang, "Compose Keyboard Shortcuts", "Phím tắt soạn thư")
+    tr(lang, "Compose Vim Shortcuts (INSERT ↔ NORMAL)", "Phím tắt Vim soạn thư (INSERT ↔ NORMAL)")
 }
 
 pub(crate) fn compose_cc_tip(lang: Lang) -> &'static str {
-    tr(lang, "Toggle Cc field (Ctrl+Shift+C)", "Hiện/ẩn trường Cc (Ctrl+Shift+C)")
+    tr(lang, "Toggle Cc field (Esc → c)", "Hiện/ẩn trường Cc (Esc → c)")
 }
 
 pub(crate) fn compose_bcc_tip(lang: Lang) -> &'static str {
-    tr(lang, "Toggle Bcc field (Ctrl+Shift+B)", "Hiện/ẩn trường Bcc (Ctrl+Shift+B)")
+    tr(lang, "Toggle Bcc field (Esc → b)", "Hiện/ẩn trường Bcc (Esc → b)")
 }
 
 pub(crate) fn compose_attach_tip(lang: Lang) -> &'static str {
-    tr(lang, "Attach files (Ctrl+Shift+A)", "Đính kèm tệp (Ctrl+Shift+A)")
+    tr(lang, "Attach files (Esc → a)", "Đính kèm tệp (Esc → a)")
 }
 
 pub(crate) fn compose_save_draft_tip(lang: Lang) -> &'static str {
-    tr(lang, "Save draft immediately (Ctrl+S)", "Lưu nháp ngay (Ctrl+S)")
+    tr(lang, "Save draft (Esc → w / Ctrl+S)", "Lưu nháp (Esc → w / Ctrl+S)")
 }
 
 pub(crate) fn compose_discard_tip(lang: Lang) -> &'static str {
-    tr(lang, "Discard draft (Ctrl+Shift+D)", "Hủy thư nháp (Ctrl+Shift+D)")
+    tr(lang, "Discard draft (Esc → dd)", "Hủy thư nháp (Esc → dd)")
+}
+
+pub(crate) fn compose_vim_mode_tip(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Click or press Esc to toggle INSERT ↔ NORMAL mode",
+        "Nhấn hoặc bấm Esc để chuyển chế độ INSERT ↔ NORMAL",
+    )
 }
 
 pub(crate) fn compose_shortcut_rows(lang: Lang) -> &'static [(&'static str, &'static str)] {
     match lang {
         Lang::En => &[
+            ("Esc", "Normal mode / Close (2nd Esc)"),
+            ("t / c / b / s / i", "Jump to To / Cc / Bcc / Subject / Body"),
+            ("j / k + Enter", "Move between fields & edit"),
+            ("p", "Contacts picker (search + ↑/↓ + Enter)"),
+            ("a", "Attach files"),
+            ("g", "Cycle signature"),
+            ("w", "Save draft (Ctrl+S in Insert)"),
+            ("dd", "Discard draft"),
             ("Ctrl+Enter", "Send email"),
-            ("Ctrl+S", "Save draft"),
-            ("Ctrl+Shift+K", "Toggle Contacts picker"),
-            ("Ctrl+Shift+C / B", "Show & focus Cc / Bcc"),
-            ("Ctrl+Shift+T", "Focus To field"),
-            ("Ctrl+Shift+A", "Attach files"),
-            ("Ctrl+Shift+G", "Cycle signature"),
-            ("Ctrl+Shift+D", "Discard draft"),
-            ("↑/↓ + Enter/Tab", "Select contact / next field"),
-            ("F1 / Ctrl+/ · Esc", "Shortcuts · Close"),
+            ("? / q", "Shortcuts help · Close modal"),
         ],
         Lang::Vi => &[
+            ("Esc", "Chế độ Normal / Đóng (Esc lần 2)"),
+            ("t / c / b / s / i", "Nhảy tới Đến / Cc / Bcc / Tiêu đề / Nội dung"),
+            ("j / k + Enter", "Di chuyển giữa các trường & sửa"),
+            ("p", "Mở Danh bạ (lọc + ↑/↓ + Enter)"),
+            ("a", "Đính kèm tệp"),
+            ("g", "Đổi nhanh chữ ký"),
+            ("w", "Lưu nháp (Ctrl+S ở Insert)"),
+            ("dd", "Hủy thư nháp"),
             ("Ctrl+Enter", "Gửi thư"),
-            ("Ctrl+S", "Lưu nháp ngay"),
-            ("Ctrl+Shift+K", "Mở / đóng Danh bạ"),
-            ("Ctrl+Shift+C / B", "Mở & trỏ vào Cc / Bcc"),
-            ("Ctrl+Shift+T", "Trỏ vào trường Đến"),
-            ("Ctrl+Shift+A", "Đính kèm tệp"),
-            ("Ctrl+Shift+G", "Đổi nhanh chữ ký"),
-            ("Ctrl+Shift+D", "Hủy thư nháp"),
-            ("↑/↓ + Enter/Tab", "Chọn liên hệ / chuyển ô"),
-            ("F1 / Ctrl+/ · Esc", "Phím tắt · Đóng"),
+            ("? / q", "Bảng phím tắt · Đóng cửa sổ"),
         ],
     }
 }

@@ -349,6 +349,16 @@ impl SnapMailApp {
                 modal.refresh_initial_focus();
                 compose_modal = Some(modal);
             }
+            Some("compose-vim") => {
+                let mut modal = ComposeModalState::new(account_id.clone());
+                modal.to_addrs = "quan.tran@partner.vn".to_string();
+                modal.subject = "Báo cáo tiến độ PoC tuần 2".to_string();
+                modal.body = "Chào anh Quân,\n\nBên mình đã nhận được tài liệu nghiệm thu và đang tiến hành kiểm tra.".to_string();
+                modal.show_shortcuts_help = true;
+                modal.normal_selected_field = crate::compose_modal::ComposeFocusTarget::Subject;
+                modal.enter_normal_mode();
+                compose_modal = Some(modal);
+            }
             Some("contacts") => contacts_modal.open(),
             Some("settings-accounts") => pending_open_settings = Some(0),
             Some("settings-rules") => pending_open_settings = Some(1),
