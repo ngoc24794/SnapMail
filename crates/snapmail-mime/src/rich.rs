@@ -604,11 +604,20 @@ fn parse_cell_html(cell_html: &str, force_bold: bool) -> RichTableCell {
 }
 
 fn find_closing_tag_ci(haystack: &str, close_tag: &str) -> Option<usize> {
+    let open_tag = close_tag.trim_start_matches('/');
     let bytes = haystack.as_bytes();
+    let mut depth: usize = 1;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'<' && starts_with_tag_ci(&haystack[i..], close_tag) {
-            return Some(i);
+        if bytes[i] == b'<' {
+            if !open_tag.is_empty() && starts_with_tag_ci(&haystack[i..], open_tag) {
+                depth += 1;
+            } else if starts_with_tag_ci(&haystack[i..], close_tag) {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
         }
         let ch = haystack[i..].chars().next().unwrap();
         i += ch.len_utf8();
@@ -1143,7 +1152,7 @@ pub fn split_quoted_reply_history(blocks: Vec<RichBlock>) -> SplitRichMessage {
                     .map(line_plain_text)
                     .find(|s| !s.trim().is_empty())
                 {
-                    let lower = first_non_empty.trim_start().to_ascii_lowercase();
+                    let lower = first_non_empty.trim_start().to_lowercase();
                     if lower.starts_with("from:") || lower.starts_with("từ:") {
                         return apply_block_split(blocks, idx, 0);
                     }

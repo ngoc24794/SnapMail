@@ -56,15 +56,9 @@ pub fn parse_raw_email(raw: &[u8]) -> Result<ParsedEmail, MailError> {
 
     let date_ts = message.date().map(|dt| dt.to_timestamp()).unwrap_or(0);
 
-    let html_body = message
-        .body_html(0)
-        .map(|s| s.into_owned())
-        .filter(|s| !s.trim().is_empty());
+    let html_body = collect_html_body(&message);
 
-    let mut plain_body = message
-        .body_text(0)
-        .map(|s| s.into_owned())
-        .unwrap_or_default();
+    let mut plain_body = collect_plain_body(&message);
 
     if plain_body.trim().is_empty() {
         if let Some(ref html) = html_body {
@@ -116,6 +110,30 @@ pub fn parse_raw_email(raw: &[u8]) -> Result<ParsedEmail, MailError> {
         in_reply_to,
         references_header,
     })
+}
+
+fn collect_html_body(message: &Message<'_>) -> Option<String> {
+    let parts: Vec<String> = message
+        .html_bodies()
+        .filter_map(|p| p.text_contents())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn collect_plain_body(message: &Message<'_>) -> String {
+    let parts: Vec<String> = message
+        .text_bodies()
+        .filter_map(|p| p.text_contents())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    parts.join("\n")
 }
 
 fn normalize_cid(raw: &str) -> String {
@@ -183,10 +201,7 @@ pub fn extract_attachment(
         .parse(raw_eml)
         .ok_or_else(|| MailError::Parse("failed to parse MIME message".into()))?;
 
-    let html_body = message
-        .body_html(0)
-        .map(|s| s.into_owned())
-        .filter(|s| !s.trim().is_empty());
+    let html_body = collect_html_body(&message);
 
     let part = collect_real_attachments(&message, html_body.as_deref())
         .into_iter()
@@ -262,6 +277,12 @@ pub fn extract_inline_images(raw: &[u8]) -> Vec<InlineImage> {
 }
 
 fn extract_inline_images_from_message(message: &Message<'_>) -> Vec<InlineImage> {
+    let html_body = collect_html_body(message);
+    let html_cids = html_body
+        .as_deref()
+        .map(collect_html_cid_refs)
+        .unwrap_or_default();
+
     let mut images = Vec::new();
     for part in &message.parts {
         let Some(ct) = part.content_type() else {
@@ -282,6 +303,14 @@ fn extract_inline_images_from_message(message: &Message<'_>) -> Vec<InlineImage>
             "webp" => "image/webp",
             _ => continue,
         };
+
+        let is_inline_disp = part
+            .content_disposition()
+            .is_some_and(|cd| cd.ctype().eq_ignore_ascii_case("inline"));
+        let is_ref_cid = is_referenced_inline_cid(part, &html_cids);
+        if !is_ref_cid && !is_inline_disp {
+            continue;
+        }
 
         let raw_cid = part
             .content_id()
@@ -314,11 +343,7 @@ pub fn prepare_sanitized_html_for_browser(raw: &[u8]) -> Result<Option<String>, 
         .parse(raw)
         .ok_or_else(|| MailError::Parse("failed to parse MIME message".into()))?;
 
-    let Some(html) = message
-        .body_html(0)
-        .map(|s| s.into_owned())
-        .filter(|s| !s.trim().is_empty())
-    else {
+    let Some(html) = collect_html_body(&message) else {
         return Ok(None);
     };
 
@@ -346,31 +371,43 @@ fn resolve_cid_sources(html: &str, images: &[InlineImage]) -> String {
     }
 
     let mut out = String::with_capacity(html.len());
-    let mut rest = html;
+    let bytes = html.as_bytes();
+    let mut i = 0;
 
-    while let Some(pos) = find_ascii_ci(rest, "cid:") {
-        out.push_str(&rest[..pos]);
-        let after_cid = &rest[pos + 4..];
-        let end = after_cid
-            .find(['"', '\'', ' ', '>', '\t', '\r', '\n'])
-            .unwrap_or(after_cid.len());
-        let target_cid = &after_cid[..end];
-
-        if let Some(img) = find_matching_image(target_cid, images) {
-            let b64 = encode_base64(&img.bytes);
-            out.push_str("data:");
-            out.push_str(&img.content_type);
-            out.push_str(";base64,");
-            out.push_str(&b64);
-        } else {
-            out.push_str("cid:");
-            out.push_str(target_cid);
+    while i < bytes.len() {
+        if bytes[i..].len() >= 4 && bytes[i..i + 4].eq_ignore_ascii_case(b"src=") {
+            let boundary_ok = i == 0
+                || matches!(bytes[i - 1], b' ' | b'\t' | b'\r' | b'\n' | b'<');
+            if boundary_ok {
+                let after_eq = &html[i + 4..];
+                let ws_len = after_eq.len() - after_eq.trim_start_matches([' ', '\t', '\r', '\n']).len();
+                let trimmed = &after_eq[ws_len..];
+                if let Some(quote) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') {
+                    let inside = &trimmed[1..];
+                    if inside.len() >= 4 && inside.as_bytes()[..4].eq_ignore_ascii_case(b"cid:") {
+                        let after_cid = &inside[4..];
+                        if let Some(end_q) = after_cid.find(quote) {
+                            let target_cid = &after_cid[..end_q];
+                            if let Some(img) = find_matching_image(target_cid, images) {
+                                out.push_str(&html[i..i + 4 + ws_len + 1]);
+                                out.push_str("data:");
+                                out.push_str(&img.content_type);
+                                out.push_str(";base64,");
+                                out.push_str(&encode_base64(&img.bytes));
+                                out.push(quote);
+                                i = i + 4 + ws_len + 1 + 4 + end_q + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
         }
-
-        rest = &after_cid[end..];
+        let ch = html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
 
-    out.push_str(rest);
     out
 }
 
@@ -451,8 +488,87 @@ fn format_address_list(addr: Option<&Address<'_>>) -> Option<String> {
     }
 }
 
+fn strip_paired_emphasis(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i..].starts_with('*') {
+            let star_count = raw[i..].bytes().take_while(|&b| b == b'*').count();
+            if star_count >= 3 {
+                out.push_str(&raw[i..i + star_count]);
+                i += star_count;
+                continue;
+            }
+            if star_count == 2 {
+                let after_open = &raw[i + 2..];
+                if after_open.chars().next().is_some_and(|c| !c.is_whitespace() && c != '*') {
+                    if let Some(rel_close) = after_open.find("**") {
+                        let inner = &after_open[..rel_close];
+                        if !inner.is_empty()
+                            && !inner.contains('\n')
+                            && inner.chars().last().is_some_and(|c| !c.is_whitespace())
+                        {
+                            out.push_str(&strip_paired_emphasis(inner));
+                            i += 2 + rel_close + 2;
+                            continue;
+                        }
+                    }
+                    // Thunderbird sometimes emits an unclosed `**Word` inside `*...*`
+                    if after_open.chars().next().is_some_and(|c| c.is_alphabetic()) {
+                        i += 2;
+                        continue;
+                    }
+                }
+                out.push_str("**");
+                i += 2;
+                continue;
+            }
+            // star_count == 1
+            let after_open = &raw[i + 1..];
+            if after_open.chars().next().is_some_and(|c| !c.is_whitespace() && c != '*') {
+                // Find closing single `*` (preceded by non-whitespace and not part of `**`)
+                let mut search_from = 0;
+                let mut found_close = None;
+                while let Some(rel) = after_open[search_from..].find('*') {
+                    let pos = search_from + rel;
+                    let before_ok = after_open[..pos]
+                        .chars()
+                        .last()
+                        .is_some_and(|c| !c.is_whitespace() && c != '*');
+                    let next_is_star = after_open[pos + 1..].starts_with('*');
+                    let after_ok = after_open[pos + 1..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_alphanumeric());
+                    if before_ok && !next_is_star && after_ok {
+                        found_close = Some(pos);
+                        break;
+                    }
+                    let star_run = after_open[pos..].bytes().take_while(|&b| b == b'*').count();
+                    search_from = pos + star_run.max(1);
+                }
+                if let Some(rel_close) = found_close {
+                    let inner = &after_open[..rel_close];
+                    if !inner.is_empty() && !inner.contains('\n') {
+                        out.push_str(&strip_paired_emphasis(inner));
+                        i += 1 + rel_close + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push('*');
+            i += 1;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub fn clean_snippet_text(raw: &str) -> String {
-    raw.replace('*', "")
+    strip_paired_emphasis(raw)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -1096,5 +1212,87 @@ mod tests {
         let raw_no_cc = "From: a@b.com\r\nTo: c@d.com\r\nSubject: No Cc\r\n\r\nHi\r\n";
         let parsed_no_cc = parse_raw_email(raw_no_cc.as_bytes()).expect("parse email without cc");
         assert!(parsed_no_cc.cc.is_none());
+    }
+
+    #[test]
+    fn attachment_image_not_duplicated_inline_and_text_cid_untouched() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let raw = concat!(
+            "From: a@example.com\r\n",
+            "To: b@example.com\r\n",
+            "Subject: Inline vs Attachment\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"MIX\"\r\n\r\n",
+            "--MIX\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>See logo <img src=\"cid:logo@example.com\"> and mention cid:logo@example.com in text.</p>\r\n",
+            "--MIX\r\n",
+            "Content-Type: image/png; name=\"logo.png\"\r\n",
+            "Content-ID: <logo@example.com>\r\n",
+            "Content-Disposition: inline; filename=\"logo.png\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\r\n",
+            "--MIX\r\n",
+            "Content-Type: image/png; name=\"photo.png\"\r\n",
+            "Content-Disposition: attachment; filename=\"photo.png\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\r\n",
+            "--MIX--\r\n"
+        );
+        let _ = png_b64;
+
+        let inline = extract_inline_images(raw.as_bytes());
+        assert_eq!(inline.len(), 1);
+        assert_eq!(inline[0].cid, "logo@example.com");
+
+        let parsed = parse_raw_email(raw.as_bytes()).expect("parse");
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename.as_deref(), Some("photo.png"));
+
+        let html = prepare_sanitized_html_for_browser(raw.as_bytes())
+            .expect("html")
+            .expect("some html");
+        assert!(html.contains("src=\"data:image/png;base64,"));
+        assert!(html.contains("mention cid:logo@example.com in text"));
+    }
+
+    #[test]
+    fn nested_table_uppercase_vietnamese_quote_multipart_and_snippet_asterisks() {
+        let html = concat!(
+            "<table><tr><td>OuterBefore",
+            "<table><tr><td>InnerCell</td></tr></table>",
+            "OuterAfter</td></tr></table>"
+        );
+        let blocks = rich::render_message_to_rich_blocks("", Some(html));
+        let all_text = format!("{blocks:?}");
+        assert!(all_text.contains("OuterBefore"));
+        assert!(all_text.contains("InnerCell"));
+        assert!(all_text.contains("OuterAfter"));
+
+        let vi_quote = "Phản hồi mới\r\n\r\n-----\r\nTỪ: Alice <alice@example.com>\r\nĐẾN: Bob <bob@example.com>\r\n\r\nNội dung cũ";
+        let quote_blocks = rich::render_message_to_rich_blocks(vi_quote, None);
+        let split = rich::split_quoted_reply_history(quote_blocks);
+        assert!(!split.quoted.is_empty());
+
+        let multipart_raw = concat!(
+            "From: a@example.com\r\n",
+            "To: b@example.com\r\n",
+            "Subject: Multipart\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"B1\"\r\n\r\n",
+            "--B1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "First part\r\n",
+            "--B1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Second part\r\n",
+            "--B1--\r\n"
+        );
+        let parsed = parse_raw_email(multipart_raw.as_bytes()).expect("multipart");
+        assert!(parsed.plain_body.contains("First part"));
+        assert!(parsed.plain_body.contains("Second part"));
+
+        let snippet = clean_snippet_text("Card ****1234 total 2 * 3 = 6 for **VIP** *item*");
+        assert_eq!(snippet, "Card ****1234 total 2 * 3 = 6 for VIP item");
     }
 }

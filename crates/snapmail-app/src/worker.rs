@@ -722,7 +722,7 @@ async fn run_worker(
                 }
                 Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
             },
-            AppCommand::RunRulesOnFolder(folder) => match store.run_rules_on_folder(&folder) {
+            AppCommand::RunRulesOnFolder(folder) => match store.run_rules_on_folder(&active_account.id, &folder) {
                 Ok(modified_count) => {
                     emit(
                         &event_tx,
@@ -801,6 +801,14 @@ async fn run_worker(
                     }
                 }
             }
+            AppCommand::ReorderRules(_)
+            | AppCommand::LoadSignatures
+            | AppCommand::SaveSignature(_)
+            | AppCommand::DeleteSignature(_)
+            | AppCommand::LoadContacts { .. }
+            | AppCommand::SaveContact(_)
+            | AppCommand::DeleteContact(_)
+            | AppCommand::HarvestContactsFromMessages => {}
         }
     }
 }

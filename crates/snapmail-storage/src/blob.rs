@@ -36,29 +36,48 @@ impl BlobStore {
         Ok((sha256_hex, rel_path))
     }
 
-    pub fn read_raw(&self, path: &Path) -> Result<Vec<u8>, MailError> {
-        let target = if path.is_relative() {
-            self.root.join(path)
-        } else {
-            path.to_path_buf()
-        };
-        Ok(fs::read(target)?)
-    }
-
-    pub fn delete_if_exists(&self, path: &Path) -> Result<(), MailError> {
+    fn resolve_safe_path(&self, path: &Path) -> Result<PathBuf, MailError> {
         use std::path::Component;
         if path.is_absolute()
             || path
                 .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir))
         {
             return Err(MailError::Storage(format!(
-                "refusing to delete unsafe blob path: {}",
+                "refusing unsafe blob path: {}",
                 path.display()
             )));
         }
-        let target = self.root.join(path);
-        match fs::remove_file(target) {
+        Ok(self.root.join(path))
+    }
+
+    pub fn read_raw(&self, path: &Path) -> Result<Vec<u8>, MailError> {
+        let target = self.resolve_safe_path(path)?;
+        let canon_root = fs::canonicalize(&self.root)?;
+        let canon_target = fs::canonicalize(&target)?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(MailError::Storage(format!(
+                "refusing blob path outside root: {}",
+                path.display()
+            )));
+        }
+        Ok(fs::read(canon_target)?)
+    }
+
+    pub fn delete_if_exists(&self, path: &Path) -> Result<(), MailError> {
+        let target = self.resolve_safe_path(path)?;
+        if !target.exists() {
+            return Ok(());
+        }
+        let canon_root = fs::canonicalize(&self.root)?;
+        let canon_target = fs::canonicalize(&target)?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(MailError::Storage(format!(
+                "refusing to delete blob path outside root: {}",
+                path.display()
+            )));
+        }
+        match fs::remove_file(canon_target) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(MailError::Io(e)),

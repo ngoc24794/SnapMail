@@ -168,8 +168,8 @@ fn mime_builder_supports_multipart_attachments() {
     let raw = build_rfc5322_message(&msg);
     let text = String::from_utf8(raw).expect("valid utf8");
     assert!(text.contains("multipart/mixed; boundary=\""));
-    assert!(text.contains("Content-Type: text/plain; name=\"=?UTF-8?B?"));
-    assert!(text.contains("Content-Disposition: attachment; filename=\"=?UTF-8?B?"));
+    assert!(text.contains("Content-Type: text/plain; name=\"b_o-c_o.txt\""));
+    assert!(text.contains("Content-Disposition: attachment; filename=\"b_o-c_o.txt\"; filename*=UTF-8''b%C3%A1o-c%C3%A1o.txt"));
 }
 
 #[test]

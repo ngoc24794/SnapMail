@@ -74,7 +74,78 @@ pub fn encode_rfc2047_utf8(text: &str) -> String {
     if clean.is_ascii() {
         return clean;
     }
-    format!("=?UTF-8?B?{}?=", encode_base64(clean.as_bytes()))
+    // RFC 2047 §2: each encoded-word must be <= 75 chars.
+    // "=?UTF-8?B?" (10) + base64(<=45 bytes => <=60 chars) + "?=" (2) = <= 72 chars.
+    const MAX_RAW_BYTES: usize = 45;
+    let mut words = Vec::new();
+    let mut start = 0;
+    while start < clean.len() {
+        let mut end = (start + MAX_RAW_BYTES).min(clean.len());
+        while end > start && !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            // Single char > MAX_RAW_BYTES shouldn't happen for UTF-8 (max 4 bytes), but guard anyway.
+            end = clean[start..]
+                .chars()
+                .next()
+                .map(|c| start + c.len_utf8())
+                .unwrap_or(clean.len());
+        }
+        words.push(format!(
+            "=?UTF-8?B?{}?=",
+            encode_base64(clean[start..end].as_bytes())
+        ));
+        start = end;
+    }
+    words.join("\r\n ")
+}
+
+fn encode_address_header(raw: &str) -> String {
+    let clean = sanitize_header_value(raw.trim());
+    if clean.is_empty() || clean.is_ascii() {
+        return clean;
+    }
+    if let Some((before_lt, rest)) = clean.rsplit_once('<') {
+        if let Some((addr, _)) = rest.split_once('>') {
+            let display = before_lt.trim().trim_matches('"').trim();
+            let addr_clean = addr.trim();
+            if display.is_empty() {
+                return format!("<{addr_clean}>");
+            }
+            return format!("{} <{addr_clean}>", encode_rfc2047_utf8(display));
+        }
+    }
+    encode_rfc2047_utf8(&clean)
+}
+
+fn ascii_fallback_filename(name: &str) -> String {
+    let sanitized = sanitize_quoted_param(name);
+    let ascii: String = sanitized
+        .chars()
+        .map(|c| if c.is_ascii() && !c.is_control() { c } else { '_' })
+        .collect();
+    let trimmed = ascii.trim();
+    if trimmed.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn encode_rfc2231_utf8(name: &str) -> String {
+    let clean = sanitize_header_value(name);
+    let mut out = String::with_capacity(clean.len() * 3);
+    for &b in clean.as_bytes() {
+        let is_attr_char = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'+' | b'$');
+        if is_attr_char {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 pub fn build_rfc5322_message(msg: &OutgoingMessage) -> Vec<u8> {
@@ -94,13 +165,13 @@ pub fn build_rfc5322_message_with_id(msg: &OutgoingMessage) -> (String, Vec<u8>)
     let date_hdr = Local::now().to_rfc2822();
 
     let mut out = String::with_capacity(512 + msg.plain_body.len());
-    let from_hdr = sanitize_header_value(msg.from.trim());
+    let from_hdr = encode_address_header(&msg.from);
     out.push_str(&format!("From: {from_hdr}\r\n"));
     if !msg.to.is_empty() {
         let to_list: Vec<String> = msg
             .to
             .iter()
-            .map(|s| sanitize_header_value(s.trim()))
+            .map(|s| encode_address_header(s))
             .filter(|s| !s.is_empty())
             .collect();
         if !to_list.is_empty() {
@@ -111,7 +182,7 @@ pub fn build_rfc5322_message_with_id(msg: &OutgoingMessage) -> (String, Vec<u8>)
         let cc_list: Vec<String> = msg
             .cc
             .iter()
-            .map(|s| sanitize_header_value(s.trim()))
+            .map(|s| encode_address_header(s))
             .filter(|s| !s.is_empty())
             .collect();
         if !cc_list.is_empty() {
@@ -161,15 +232,25 @@ pub fn build_rfc5322_message_with_id(msg: &OutgoingMessage) -> (String, Vec<u8>)
 
         for att in &msg.attachments {
             let safe_name = sanitize_quoted_param(&att.filename);
-            let encoded_name = sanitize_quoted_param(&encode_rfc2047_utf8(&safe_name));
             let safe_ct = sanitize_header_value(&att.content_type);
             out.push_str(&format!("--{boundary}\r\n"));
-            out.push_str(&format!(
-                "Content-Type: {safe_ct}; name=\"{encoded_name}\"\r\n"
-            ));
-            out.push_str(&format!(
-                "Content-Disposition: attachment; filename=\"{encoded_name}\"\r\n"
-            ));
+            if safe_name.is_ascii() {
+                out.push_str(&format!(
+                    "Content-Type: {safe_ct}; name=\"{safe_name}\"\r\n"
+                ));
+                out.push_str(&format!(
+                    "Content-Disposition: attachment; filename=\"{safe_name}\"\r\n"
+                ));
+            } else {
+                let ascii_name = ascii_fallback_filename(&safe_name);
+                let rfc2231_name = encode_rfc2231_utf8(&att.filename);
+                out.push_str(&format!(
+                    "Content-Type: {safe_ct}; name=\"{ascii_name}\"\r\n"
+                ));
+                out.push_str(&format!(
+                    "Content-Disposition: attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{rfc2231_name}\r\n"
+                ));
+            }
             out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
             out.push_str(&encode_base64_wrapped(&att.bytes));
             out.push_str("\r\n");
@@ -265,5 +346,39 @@ mod tests {
         assert!(raw.contains("References: <root@example.com> <parent123@example.com>\r\n"));
         assert!(!raw.contains("<<"));
         assert!(!raw.contains(">>"));
+    }
+
+    #[test]
+    fn rfc2047_chunks_under_75_chars_encodes_display_names_and_emits_rfc2231_filenames() {
+        let long_vi = "Báo cáo tổng hợp doanh thu quý IV năm 2026 của phòng kinh doanh khu vực miền Bắc";
+        let encoded = encode_rfc2047_utf8(long_vi);
+        let words: Vec<&str> = encoded.split("\r\n ").collect();
+        assert!(words.len() >= 2, "expected multiple folded encoded-words");
+        for word in &words {
+            assert!(word.len() <= 75, "encoded-word exceeded 75 chars: {}", word.len());
+            assert!(word.starts_with("=?UTF-8?B?") && word.ends_with("?="));
+        }
+
+        let msg = OutgoingMessage {
+            from: "Nguyễn Văn A <vana@example.com>".into(),
+            to: vec!["Trần Thị B <thib@example.com>".into()],
+            cc: vec!["Lê Văn C <vanc@example.com>".into()],
+            subject: long_vi.into(),
+            plain_body: "Xin chào".into(),
+            attachments: vec![OutgoingAttachment {
+                filename: "Báo cáo tài chính.pdf".into(),
+                content_type: "application/pdf".into(),
+                bytes: b"%PDF".to_vec(),
+            }],
+            ..Default::default()
+        };
+        let raw = String::from_utf8(build_rfc5322_message(&msg)).expect("utf8");
+        assert!(raw.contains("From: =?UTF-8?B?"));
+        assert!(raw.contains("<vana@example.com>\r\n"));
+        assert!(raw.contains("To: =?UTF-8?B?"));
+        assert!(raw.contains("<thib@example.com>\r\n"));
+        assert!(raw.contains("Cc: =?UTF-8?B?"));
+        assert!(raw.contains("<vanc@example.com>\r\n"));
+        assert!(raw.contains("filename*=UTF-8''B%C3%A1o%20c%C3%A1o%20t%C3%A0i%20ch%C3%ADnh.pdf"));
     }
 }

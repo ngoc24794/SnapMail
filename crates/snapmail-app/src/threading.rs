@@ -353,6 +353,7 @@ mod tests {
             snippet: String::new(),
             is_read,
             has_attachments: false,
+            attachment_count: 0,
             message_id_header: msg_id.map(ToString::to_string),
             in_reply_to: in_reply_to.map(ToString::to_string),
             references_header: refs.map(ToString::to_string),

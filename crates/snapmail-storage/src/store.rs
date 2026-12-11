@@ -3,11 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension};
 use snapmail_core::{
-    new_id, Account, AccountSettings, Draft, ExtractedAttachment, Folder, Label, MailError,
-    MessageDetail, MessageFilter, MessageHeader, OutgoingMessage, RuleActions, TlsMode,
-    FOLDER_ARCHIVE, FOLDER_DRAFTS, FOLDER_INBOX, FOLDER_SENT, FOLDER_TRASH, SYSTEM_FOLDERS,
+    new_id, Account, AccountSettings, Contact, Draft, EmailSignature, ExtractedAttachment, Folder,
+    Label, MailError, MessageDetail, MessageFilter, MessageHeader, OutgoingMessage, RuleActions,
+    TlsMode, FOLDER_ARCHIVE, FOLDER_DRAFTS, FOLDER_INBOX, FOLDER_SENT, FOLDER_TRASH,
+    SYSTEM_FOLDERS,
 };
 use snapmail_mime::{extract_attachment, parse_raw_email};
 
@@ -17,12 +18,102 @@ pub(crate) fn map_sqlite_err(err: rusqlite::Error) -> MailError {
     MailError::Storage(err.to_string())
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StartupSnapshot {
+    pub app_settings: HashMap<String, String>,
+    pub active_account: Option<Account>,
+}
+
 pub struct MailStore {
     conn: Connection,
     blobs: BlobStore,
 }
 
 impl MailStore {
+    pub fn read_startup_snapshot(db_path: &Path) -> Option<StartupSnapshot> {
+        if !db_path.exists() {
+            return None;
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+
+        let mut app_settings = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM app_settings") {
+            if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+                for row in rows.flatten() {
+                    app_settings.insert(row.0, row.1);
+                }
+            }
+        }
+
+        let active_id = app_settings
+            .get("active_account_id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let active_account = if let Some(ref id) = active_id {
+            conn.query_row(
+                "SELECT id, email, display_name, host, port, username, protocol FROM accounts WHERE id = ?1",
+                params![id],
+                |row| {
+                    let email: String = row.get(1)?;
+                    let username: String = row
+                        .get::<_, Option<String>>(5)?
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| email.clone());
+                    Ok(Account {
+                        id: row.get(0)?,
+                        email,
+                        display_name: row.get::<_, Option<String>>(2)?.filter(|s| !s.trim().is_empty()),
+                        host: row.get(3)?,
+                        port: row.get::<_, i64>(4)? as u16,
+                        username,
+                        protocol: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+        } else {
+            None
+        }
+        .or_else(|| {
+            conn.query_row(
+                "SELECT id, email, display_name, host, port, username, protocol FROM accounts ORDER BY email ASC LIMIT 1",
+                [],
+                |row| {
+                    let email: String = row.get(1)?;
+                    let username: String = row
+                        .get::<_, Option<String>>(5)?
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| email.clone());
+                    Ok(Account {
+                        id: row.get(0)?,
+                        email,
+                        display_name: row.get::<_, Option<String>>(2)?.filter(|s| !s.trim().is_empty()),
+                        host: row.get(3)?,
+                        port: row.get::<_, i64>(4)? as u16,
+                        username,
+                        protocol: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+
+        Some(StartupSnapshot {
+            app_settings,
+            active_account,
+        })
+    }
+
     pub fn open(db_path: impl AsRef<Path>, blobs_root: impl Into<PathBuf>) -> Result<Self, MailError> {
         let db_path = db_path.as_ref();
         if let Some(parent) = db_path.parent() {
@@ -34,6 +125,7 @@ impl MailStore {
         let conn = Connection::open(db_path).map_err(map_sqlite_err)?;
         conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
 
@@ -132,6 +224,29 @@ impl MailStore {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS signatures (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                body TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                include_on_new INTEGER NOT NULL DEFAULT 1,
+                include_on_reply INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS contacts (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                company TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                last_used_ts INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
             ",
         )
         .map_err(map_sqlite_err)?;
@@ -139,8 +254,6 @@ impl MailStore {
         let blobs = BlobStore::new(blobs_root)?;
         let store = Self { conn, blobs };
         store.migrate_schema()?;
-        store.backfill_thread_headers()?;
-        store.backfill_to_addr()?;
         Ok(store)
     }
 
@@ -160,6 +273,7 @@ impl MailStore {
             "ALTER TABLE messages ADD COLUMN is_starred INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE messages ADD COLUMN to_addr TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE messages ADD COLUMN cc_addr TEXT",
+            "ALTER TABLE messages ADD COLUMN attachment_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE drafts ADD COLUMN attachments_json TEXT",
         ] {
             if let Err(err) = self.conn.execute(sql, []) {
@@ -168,6 +282,49 @@ impl MailStore {
                     return Err(map_sqlite_err(err));
                 }
             }
+        }
+
+        self.conn
+            .execute_batch(
+                "
+                CREATE INDEX IF NOT EXISTS idx_messages_acct_folder_date
+                    ON messages(account_id, folder, date_ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_messages_acct_starred
+                    ON messages(account_id, is_starred);
+                CREATE INDEX IF NOT EXISTS idx_drafts_account
+                    ON drafts(account_id);
+                CREATE INDEX IF NOT EXISTS idx_message_labels_label
+                    ON message_labels(label_id);
+                CREATE INDEX IF NOT EXISTS idx_signatures_account
+                    ON signatures(account_id);
+                CREATE INDEX IF NOT EXISTS idx_contacts_email
+                    ON contacts(email);
+                CREATE INDEX IF NOT EXISTS idx_contacts_name
+                    ON contacts(name);
+                CREATE INDEX IF NOT EXISTS idx_contacts_rank
+                    ON contacts(is_favorite DESC, use_count DESC, last_used_ts DESC);
+                ",
+            )
+            .map_err(map_sqlite_err)?;
+
+        const CURRENT_SCHEMA_VERSION: i64 = 1;
+        let user_version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(map_sqlite_err)?;
+
+        if user_version < CURRENT_SCHEMA_VERSION {
+            self.conn
+                .execute(
+                    "UPDATE messages SET attachment_count = 1 WHERE has_attachments = 1 AND attachment_count = 0",
+                    [],
+                )
+                .map_err(map_sqlite_err)?;
+            self.backfill_thread_headers()?;
+            self.backfill_to_addr()?;
+            self.conn
+                .execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))
+                .map_err(map_sqlite_err)?;
         }
         Ok(())
     }
@@ -463,7 +620,8 @@ impl MailStore {
         let (_sha256, rel_path) = self.blobs.write_raw(raw)?;
         let parsed = parse_raw_email(raw)?;
         let id = new_id();
-        let has_attachments = !parsed.attachments.is_empty();
+        let attachment_count = parsed.attachments.len() as u32;
+        let has_attachments = attachment_count > 0;
         let blob_path_str = rel_path.to_string_lossy().replace('\\', "/");
 
         let inserted = self
@@ -471,9 +629,9 @@ impl MailStore {
             .execute(
                 "INSERT OR IGNORE INTO messages (
                     id, account_id, remote_uid, subject, sender, date_ts,
-                    snippet, plain_body, raw_blob_path, is_read, has_attachments,
+                    snippet, plain_body, raw_blob_path, is_read, has_attachments, attachment_count,
                     message_id_header, in_reply_to, references_header, to_addr, cc_addr
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     id,
                     account_id,
@@ -485,6 +643,7 @@ impl MailStore {
                     parsed.plain_body,
                     blob_path_str,
                     i64::from(has_attachments),
+                    i64::from(attachment_count),
                     parsed.message_id_header,
                     parsed.in_reply_to,
                     parsed.references_header,
@@ -510,6 +669,7 @@ impl MailStore {
             snippet: parsed.snippet,
             is_read: false,
             has_attachments,
+            attachment_count,
             message_id_header: parsed.message_id_header,
             in_reply_to: parsed.in_reply_to,
             references_header: parsed.references_header,
@@ -572,8 +732,15 @@ impl MailStore {
             .map(|p| p.snippet.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| outgoing.plain_body.chars().take(150).collect());
-        let has_attachments = !outgoing.attachments.is_empty()
-            || parsed.as_ref().is_some_and(|p| !p.attachments.is_empty());
+        let attachment_count = if !outgoing.attachments.is_empty() {
+            outgoing.attachments.len() as u32
+        } else {
+            parsed
+                .as_ref()
+                .map(|p| p.attachments.len() as u32)
+                .unwrap_or(0)
+        };
+        let has_attachments = attachment_count > 0;
 
         let norm_msg_id = message_id_header
             .trim()
@@ -601,9 +768,9 @@ impl MailStore {
             .execute(
                 "INSERT INTO messages (
                     id, account_id, remote_uid, subject, sender, date_ts,
-                    snippet, plain_body, raw_blob_path, is_read, has_attachments,
+                    snippet, plain_body, raw_blob_path, is_read, has_attachments, attachment_count,
                     message_id_header, in_reply_to, references_header, folder, is_starred, to_addr, cc_addr
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?16)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17)",
                 params![
                     id,
                     account_id,
@@ -615,6 +782,7 @@ impl MailStore {
                     plain_body,
                     blob_path_str,
                     i64::from(has_attachments),
+                    i64::from(attachment_count),
                     norm_msg_id,
                     in_reply_to,
                     references_header,
@@ -637,6 +805,7 @@ impl MailStore {
             snippet,
             is_read: true,
             has_attachments,
+            attachment_count,
             message_id_header: (!norm_msg_id.is_empty()).then_some(norm_msg_id),
             in_reply_to,
             references_header,
@@ -655,7 +824,7 @@ impl MailStore {
 
         let mut sql = String::from(
             "SELECT id, account_id, remote_uid, subject, sender, date_ts, snippet, is_read, has_attachments,
-                    message_id_header, in_reply_to, references_header, folder, is_starred, to_addr, cc_addr
+                    message_id_header, in_reply_to, references_header, folder, is_starred, to_addr, cc_addr, attachment_count
              FROM messages WHERE 1=1",
         );
         let mut bind_values: Vec<Value> = Vec::new();
@@ -716,7 +885,7 @@ impl MailStore {
 
         let mut sql = String::from(
             "SELECT m.id, m.account_id, m.remote_uid, m.subject, m.sender, m.date_ts, m.snippet, m.is_read, m.has_attachments,
-                    m.message_id_header, m.in_reply_to, m.references_header, m.folder, m.is_starred, m.to_addr, m.cc_addr
+                    m.message_id_header, m.in_reply_to, m.references_header, m.folder, m.is_starred, m.to_addr, m.cc_addr, m.attachment_count
              FROM messages_fts f
              JOIN messages m ON m.rowid = f.rowid
              WHERE messages_fts MATCH ?1",
@@ -725,6 +894,18 @@ impl MailStore {
         append_message_filters(&mut sql, &mut bind_values, filter, "m.");
 
         sql.push_str(" ORDER BY m.date_ts DESC, m.rowid DESC");
+
+        if let Some(limit) = filter.limit {
+            bind_values.push(Value::Integer(limit as i64));
+            sql.push_str(&format!(" LIMIT ?{}", bind_values.len()));
+        }
+        if let Some(offset) = filter.offset {
+            if filter.limit.is_none() {
+                sql.push_str(" LIMIT -1");
+            }
+            bind_values.push(Value::Integer(offset as i64));
+            sql.push_str(&format!(" OFFSET ?{}", bind_values.len()));
+        }
 
         let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_err)?;
         let rows = stmt
@@ -745,14 +926,14 @@ impl MailStore {
             .conn
             .query_row(
                 "SELECT id, account_id, remote_uid, subject, sender, date_ts, snippet, is_read, has_attachments,
-                        message_id_header, in_reply_to, references_header, folder, is_starred, to_addr, cc_addr,
+                        message_id_header, in_reply_to, references_header, folder, is_starred, to_addr, cc_addr, attachment_count,
                         plain_body, raw_blob_path
                  FROM messages WHERE id = ?1",
                 params![message_id],
                 |row| {
                     let header = row_to_header(row)?;
-                    let plain_body: String = row.get(16)?;
-                    let raw_blob_path: String = row.get(17)?;
+                    let plain_body: String = row.get(17)?;
+                    let raw_blob_path: String = row.get(18)?;
                     Ok((header, plain_body, raw_blob_path))
                 },
             )
@@ -1083,6 +1264,12 @@ impl MailStore {
         if trimmed.is_empty() {
             return Err(MailError::Storage("folder name cannot be empty".into()));
         }
+        let lower = trimmed.to_ascii_lowercase();
+        if SYSTEM_FOLDERS.iter().any(|sys| *sys == lower) {
+            return Err(MailError::Storage(format!(
+                "'{trimmed}' is a reserved system folder name"
+            )));
+        }
         self.conn
             .execute(
                 "UPDATE folders SET name = ?1 WHERE id = ?2",
@@ -1147,13 +1334,17 @@ impl MailStore {
                 "SELECT ml.label_id, COUNT(*)
                  FROM message_labels ml
                  JOIN messages m ON m.id = ml.message_id
-                 WHERE m.account_id = ?1
+                 WHERE m.account_id = ?1 AND m.folder != 'trash'
                  GROUP BY ml.label_id",
                 vec![Value::Text(acc_id.to_string())],
             )
         } else {
             (
-                "SELECT label_id, COUNT(*) FROM message_labels GROUP BY label_id",
+                "SELECT ml.label_id, COUNT(*)
+                 FROM message_labels ml
+                 JOIN messages m ON m.id = ml.message_id
+                 WHERE m.folder != 'trash'
+                 GROUP BY ml.label_id",
                 Vec::new(),
             )
         };
@@ -1278,15 +1469,20 @@ impl MailStore {
         message_id: &str,
         label_ids: &[String],
     ) -> Result<(), MailError> {
-        self.conn
-            .execute(
-                "DELETE FROM message_labels WHERE message_id = ?1",
-                params![message_id],
+        let tx = self.conn.unchecked_transaction().map_err(map_sqlite_err)?;
+        tx.execute(
+            "DELETE FROM message_labels WHERE message_id = ?1",
+            params![message_id],
+        )
+        .map_err(map_sqlite_err)?;
+        for label_id in label_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?1, ?2)",
+                params![message_id, label_id],
             )
             .map_err(map_sqlite_err)?;
-        for label_id in label_ids {
-            self.add_label_to_message(message_id, label_id)?;
         }
+        tx.commit().map_err(map_sqlite_err)?;
         Ok(())
     }
 
@@ -1298,29 +1494,31 @@ impl MailStore {
             return Ok(());
         }
 
-        let placeholders: String = (1..=headers.len())
-            .map(|idx| format!("?{idx}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT message_id, label_id FROM message_labels WHERE message_id IN ({placeholders})"
-        );
-        let params: Vec<Value> = headers
-            .iter()
-            .map(|h| Value::Text(h.id.clone()))
-            .collect();
-
-        let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_err)?;
-        let rows = stmt
-            .query_map(params_from_iter(params.iter()), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(map_sqlite_err)?;
-
         let mut by_msg: HashMap<String, Vec<String>> = HashMap::new();
-        for row in rows {
-            let (msg_id, label_id) = row.map_err(map_sqlite_err)?;
-            by_msg.entry(msg_id).or_default().push(label_id);
+        for chunk in headers.chunks(500) {
+            let placeholders: String = (1..=chunk.len())
+                .map(|idx| format!("?{idx}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT message_id, label_id FROM message_labels WHERE message_id IN ({placeholders})"
+            );
+            let params: Vec<Value> = chunk
+                .iter()
+                .map(|h| Value::Text(h.id.clone()))
+                .collect();
+
+            let mut stmt = self.conn.prepare(&sql).map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params_from_iter(params.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(map_sqlite_err)?;
+
+            for row in rows {
+                let (msg_id, label_id) = row.map_err(map_sqlite_err)?;
+                by_msg.entry(msg_id).or_default().push(label_id);
+            }
         }
 
         for h in headers.iter_mut() {
@@ -1629,6 +1827,7 @@ pub(crate) fn row_to_header(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message
         snippet: row.get(6)?,
         is_read: row.get::<_, i64>(7)? != 0,
         has_attachments: row.get::<_, i64>(8)? != 0,
+        attachment_count: row.get::<_, Option<i64>>(16)?.unwrap_or(0).max(0) as u32,
         message_id_header: row.get::<_, Option<String>>(9)?.filter(|s| !s.is_empty()),
         in_reply_to: row.get::<_, Option<String>>(10)?.filter(|s| !s.is_empty()),
         references_header: row.get::<_, Option<String>>(11)?.filter(|s| !s.is_empty()),
@@ -1659,4 +1858,439 @@ fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<Draft> {
         attachments,
         updated_ts: row.get(9)?,
     })
+}
+
+impl MailStore {
+    pub fn list_signatures(&self, account_id: Option<&str>) -> Result<Vec<EmailSignature>, MailError> {
+        let mut out = Vec::new();
+        if let Some(acc_id) = account_id {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, account_id, name, body, is_default, include_on_new, include_on_reply, updated_at
+                     FROM signatures
+                     WHERE account_id = ?1
+                     ORDER BY is_default DESC, name ASC, id ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![acc_id], row_to_signature)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, account_id, name, body, is_default, include_on_new, include_on_reply, updated_at
+                     FROM signatures
+                     ORDER BY is_default DESC, name ASC, id ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], row_to_signature)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_signature(&self, sig: &EmailSignature) -> Result<EmailSignature, MailError> {
+        let mut saved = sig.clone();
+        if saved.id.trim().is_empty() {
+            saved.id = new_id();
+        }
+        saved.name = saved.name.trim().to_string();
+        if saved.name.is_empty() {
+            return Err(MailError::Storage("signature name cannot be empty".into()));
+        }
+        saved.updated_at = Utc::now().timestamp();
+
+        let tx = self.conn.unchecked_transaction().map_err(map_sqlite_err)?;
+        if saved.is_default {
+            tx.execute(
+                "UPDATE signatures SET is_default = 0 WHERE account_id = ?1 AND id != ?2",
+                params![saved.account_id, saved.id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        tx.execute(
+            "INSERT INTO signatures (
+                id, account_id, name, body, is_default, include_on_new, include_on_reply, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                account_id = excluded.account_id,
+                name = excluded.name,
+                body = excluded.body,
+                is_default = excluded.is_default,
+                include_on_new = excluded.include_on_new,
+                include_on_reply = excluded.include_on_reply,
+                updated_at = excluded.updated_at",
+            params![
+                saved.id,
+                saved.account_id,
+                saved.name,
+                saved.body,
+                i64::from(saved.is_default),
+                i64::from(saved.include_on_new),
+                i64::from(saved.include_on_reply),
+                saved.updated_at,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(saved)
+    }
+
+    pub fn delete_signature(&self, id: &str) -> Result<(), MailError> {
+        self.conn
+            .execute("DELETE FROM signatures WHERE id = ?1", params![id])
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    pub fn list_contacts(&self, query: Option<&str>) -> Result<Vec<Contact>, MailError> {
+        let q = query.map(str::trim).filter(|s| !s.is_empty());
+        let mut out = Vec::new();
+        if let Some(q) = q {
+            let pattern = format!("%{}%", q.to_lowercase());
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, name, email, company, notes, is_favorite, use_count, last_used_ts, updated_at
+                     FROM contacts
+                     WHERE LOWER(name) LIKE ?1 OR LOWER(email) LIKE ?1 OR LOWER(company) LIKE ?1
+                     ORDER BY is_favorite DESC, use_count DESC, last_used_ts DESC, name ASC, email ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![pattern], row_to_contact)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, name, email, company, notes, is_favorite, use_count, last_used_ts, updated_at
+                     FROM contacts
+                     ORDER BY is_favorite DESC, use_count DESC, last_used_ts DESC, name ASC, email ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], row_to_contact)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_contact(&self, contact: &Contact) -> Result<Contact, MailError> {
+        let mut saved = contact.clone();
+        saved.email = saved.email.trim().to_string();
+        if !is_valid_email(&saved.email) {
+            return Err(MailError::Storage("contact email is invalid or empty".into()));
+        }
+        saved.name = saved.name.trim().to_string();
+        saved.company = saved.company.trim().to_string();
+        saved.notes = saved.notes.trim().to_string();
+        saved.updated_at = Utc::now().timestamp();
+
+        let existing_by_email: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM contacts WHERE email = ?1",
+                params![saved.email],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+
+        if saved.id.trim().is_empty() {
+            saved.id = existing_by_email.unwrap_or_else(new_id);
+        } else if let Some(other_id) = existing_by_email {
+            if other_id != saved.id {
+                return Err(MailError::Storage(format!(
+                    "a contact with email '{}' already exists",
+                    saved.email
+                )));
+            }
+        }
+
+        self.conn
+            .execute(
+                "INSERT INTO contacts (
+                    id, name, email, company, notes, is_favorite, use_count, last_used_ts, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    email = excluded.email,
+                    company = excluded.company,
+                    notes = excluded.notes,
+                    is_favorite = excluded.is_favorite,
+                    use_count = excluded.use_count,
+                    last_used_ts = excluded.last_used_ts,
+                    updated_at = excluded.updated_at",
+                params![
+                    saved.id,
+                    saved.name,
+                    saved.email,
+                    saved.company,
+                    saved.notes,
+                    i64::from(saved.is_favorite),
+                    i64::from(saved.use_count),
+                    saved.last_used_ts,
+                    saved.updated_at,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+
+        Ok(saved)
+    }
+
+    pub fn delete_contact(&self, id: &str) -> Result<(), MailError> {
+        self.conn
+            .execute("DELETE FROM contacts WHERE id = ?1", params![id])
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    pub fn touch_or_insert_contact(
+        &self,
+        name: &str,
+        email: &str,
+        bump_usage: bool,
+    ) -> Result<(), MailError> {
+        let _ = self.touch_or_insert_contact_inner(name, email, bump_usage)?;
+        Ok(())
+    }
+
+    fn touch_or_insert_contact_inner(
+        &self,
+        name: &str,
+        email: &str,
+        bump_usage: bool,
+    ) -> Result<bool, MailError> {
+        let clean_email = email.trim();
+        if !is_valid_email(clean_email) {
+            return Ok(false);
+        }
+        let clean_name = name.trim();
+        let now = Utc::now().timestamp();
+
+        let existing: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, name FROM contacts WHERE email = ?1",
+                params![clean_email],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+
+        if let Some((id, existing_name)) = existing {
+            let new_name = if existing_name.trim().is_empty() && !clean_name.is_empty() {
+                Some(clean_name)
+            } else {
+                None
+            };
+            if bump_usage {
+                if let Some(n) = new_name {
+                    self.conn
+                        .execute(
+                            "UPDATE contacts SET name = ?1, use_count = use_count + 1, last_used_ts = ?2, updated_at = ?2 WHERE id = ?3",
+                            params![n, now, id],
+                        )
+                        .map_err(map_sqlite_err)?;
+                } else {
+                    self.conn
+                        .execute(
+                            "UPDATE contacts SET use_count = use_count + 1, last_used_ts = ?1, updated_at = ?1 WHERE id = ?2",
+                            params![now, id],
+                        )
+                        .map_err(map_sqlite_err)?;
+                }
+            } else if let Some(n) = new_name {
+                self.conn
+                    .execute(
+                        "UPDATE contacts SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![n, now, id],
+                    )
+                    .map_err(map_sqlite_err)?;
+            }
+            return Ok(false);
+        }
+
+        let id = new_id();
+        let use_count: i64 = if bump_usage { 1 } else { 0 };
+        let last_used: i64 = if bump_usage { now } else { 0 };
+        self.conn
+            .execute(
+                "INSERT INTO contacts (id, name, email, company, notes, is_favorite, use_count, last_used_ts, updated_at)
+                 VALUES (?1, ?2, ?3, '', '', 0, ?4, ?5, ?6)",
+                params![id, clean_name, clean_email, use_count, last_used, now],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(true)
+    }
+
+    pub fn harvest_contacts_from_messages(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<usize, MailError> {
+        let mut raw_headers: Vec<(String, String, Option<String>)> = Vec::new();
+        if let Some(acc_id) = account_id {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT sender, to_addr, cc_addr FROM messages WHERE account_id = ?1")
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![acc_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                raw_headers.push(row.map_err(map_sqlite_err)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT sender, to_addr, cc_addr FROM messages")
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                raw_headers.push(row.map_err(map_sqlite_err)?);
+            }
+        }
+
+        let tx = self.conn.unchecked_transaction().map_err(map_sqlite_err)?;
+        let mut added = 0usize;
+        for (sender, to_addr, cc_addr) in raw_headers {
+            for header in [
+                sender.as_str(),
+                to_addr.as_str(),
+                cc_addr.as_deref().unwrap_or(""),
+            ] {
+                for (name, email) in parse_email_addresses(header) {
+                    if self.touch_or_insert_contact_inner(&name, &email, false)? {
+                        added += 1;
+                    }
+                }
+            }
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(added)
+    }
+}
+
+fn row_to_signature(row: &rusqlite::Row<'_>) -> rusqlite::Result<EmailSignature> {
+    Ok(EmailSignature {
+        id: row.get(0)?,
+        account_id: row.get(1)?,
+        name: row.get(2)?,
+        body: row.get(3)?,
+        is_default: row.get::<_, i64>(4)? != 0,
+        include_on_new: row.get::<_, i64>(5)? != 0,
+        include_on_reply: row.get::<_, i64>(6)? != 0,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn row_to_contact(row: &rusqlite::Row<'_>) -> rusqlite::Result<Contact> {
+    Ok(Contact {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        email: row.get(2)?,
+        company: row.get(3)?,
+        notes: row.get(4)?,
+        is_favorite: row.get::<_, i64>(5)? != 0,
+        use_count: row.get::<_, i64>(6)?.max(0) as u32,
+        last_used_ts: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+fn is_valid_email(email: &str) -> bool {
+    let trimmed = email.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+}
+
+pub fn parse_email_addresses(header: &str) -> Vec<(String, String)> {
+    let mut results = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let bytes = header.as_bytes();
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if b == b',' && !in_quotes {
+            if let Some(pair) = parse_single_email_address(&header[start..idx]) {
+                results.push(pair);
+            }
+            start = idx + 1;
+        }
+    }
+    if start <= header.len() {
+        if let Some(pair) = parse_single_email_address(&header[start..]) {
+            results.push(pair);
+        }
+    }
+    results
+}
+
+fn parse_single_email_address(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((before_lt, rest)) = trimmed.rsplit_once('<') {
+        if let Some((addr, _)) = rest.split_once('>') {
+            let clean_addr = addr.trim();
+            if !is_valid_email(clean_addr) {
+                return None;
+            }
+            let display = before_lt.trim().trim_matches('"').trim().to_string();
+            return Some((display, clean_addr.to_string()));
+        }
+    }
+    if is_valid_email(trimmed) {
+        return Some((String::new(), trimmed.to_string()));
+    }
+    None
 }

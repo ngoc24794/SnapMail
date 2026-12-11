@@ -190,6 +190,8 @@ pub struct MessageHeader {
     pub is_read: bool,
     pub has_attachments: bool,
     #[serde(default)]
+    pub attachment_count: u32,
+    #[serde(default)]
     pub message_id_header: Option<String>,
     #[serde(default)]
     pub in_reply_to: Option<String>,
@@ -261,4 +263,31 @@ pub struct Draft {
     #[serde(default)]
     pub attachments: Vec<String>,
     pub updated_ts: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EmailSignature {
+    pub id: String,
+    pub account_id: String,
+    pub name: String,
+    pub body: String,
+    pub is_default: bool,
+    pub include_on_new: bool,
+    pub include_on_reply: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Contact {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub company: String,
+    pub notes: String,
+    pub is_favorite: bool,
+    pub use_count: u32,
+    pub last_used_ts: i64,
+    pub updated_at: i64,
 }

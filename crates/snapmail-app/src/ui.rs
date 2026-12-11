@@ -1072,6 +1072,13 @@ impl SnapMailApp {
                             modal.status = Some((true, msg));
                         }
                     }
+                    AppEvent::RuleSaved(_)
+                    | AppEvent::SignaturesLoaded(_)
+                    | AppEvent::SignatureSaved(_)
+                    | AppEvent::ContactsLoaded(_)
+                    | AppEvent::ContactSaved(_)
+                    | AppEvent::ContactsHarvested(_)
+                    | AppEvent::SyncError(_) => {}
                 },
                 WorkerEvent::MessageLoaded(payload) => {
                     let msg_id = payload.detail.header.id.clone();
@@ -5247,6 +5254,7 @@ mod tests {
                     snippet: String::new(),
                     is_read: true,
                     has_attachments: false,
+                    attachment_count: 0,
                     message_id_header: None,
                     in_reply_to: None,
                     references_header: None,

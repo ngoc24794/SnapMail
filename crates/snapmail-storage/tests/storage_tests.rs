@@ -573,7 +573,7 @@ async fn mail_rules_engine_matching_priority_sync_and_run_on_inbox() {
         .expect("save rule 3");
 
     let modified = store
-        .run_rules_on_folder(FOLDER_INBOX)
+        .run_rules_on_folder(&acc.id, FOLDER_INBOX)
         .expect("run rules on inbox");
     assert_eq!(modified, 1);
 
@@ -898,4 +898,308 @@ fn keyring_uses_real_os_persistence_and_account_id_fallback() {
     if let Ok(entry) = keyring::Entry::new("snapmail", &format!("acct:{test_id}:pop3")) {
         let _ = entry.delete_credential();
     }
+}
+
+#[test]
+fn reorder_rules_normalizes_priorities_atomically_with_gaps() {
+    let (_dir, store) = open_temp_store();
+    let r1 = store
+        .save_rule(&MailRule {
+            id: String::new(),
+            name: "R1".into(),
+            enabled: true,
+            priority: 50,
+            ..Default::default()
+        })
+        .unwrap();
+    let r2 = store
+        .save_rule(&MailRule {
+            id: String::new(),
+            name: "R2".into(),
+            enabled: true,
+            priority: 60,
+            ..Default::default()
+        })
+        .unwrap();
+    let r3 = store
+        .save_rule(&MailRule {
+            id: String::new(),
+            name: "R3".into(),
+            enabled: true,
+            priority: 70,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Swap r2 and r3 -> order [r1, r3, r2]
+    store
+        .reorder_rules(&[r1.id.clone(), r3.id.clone(), r2.id.clone()])
+        .expect("reorder rules");
+    let rules = store.list_rules().unwrap();
+    assert_eq!(
+        rules.iter().map(|r| (r.id.as_str(), r.priority)).collect::<Vec<_>>(),
+        vec![
+            (r1.id.as_str(), 10),
+            (r3.id.as_str(), 20),
+            (r2.id.as_str(), 30),
+        ]
+    );
+}
+
+#[test]
+fn run_rules_on_folder_is_account_scoped() {
+    let (_dir, store) = open_temp_store();
+    let acc1 = store
+        .upsert_account("a1@example.vn", "pop3s", "mail.example.vn", 995)
+        .unwrap();
+    let acc2 = store
+        .upsert_account("a2@example.vn", "pop3s", "mail.example.vn", 995)
+        .unwrap();
+
+    let raw = b"From: vip@partner.vn\r\nTo: all@example.vn\r\nSubject: VIP\r\n\r\nHello\r\n";
+    let m1 = store.save_raw_message(&acc1.id, "u1", raw).unwrap().unwrap();
+    let m2 = store.save_raw_message(&acc2.id, "u1", raw).unwrap().unwrap();
+
+    store
+        .save_rule(&MailRule {
+            id: String::new(),
+            name: "Star VIP".into(),
+            enabled: true,
+            priority: 10,
+            match_mode: RuleMatchMode::Any,
+            conditions: RuleConditions {
+                sender_list: vec!["@partner.vn".into()],
+                ..Default::default()
+            },
+            actions: RuleActions {
+                star: true,
+                ..Default::default()
+            },
+            stop_processing: false,
+        })
+        .unwrap();
+
+    let modified = store.run_rules_on_folder(&acc1.id, FOLDER_INBOX).unwrap();
+    assert_eq!(modified, 1);
+    assert!(store.get_message_header(&m1.id).unwrap().unwrap().is_starred);
+    assert!(!store.get_message_header(&m2.id).unwrap().unwrap().is_starred);
+}
+
+#[test]
+fn attachment_count_persisted_and_labels_exclude_trash_and_reserved_folder_rename_rejected() {
+    let (_dir, store) = open_temp_store();
+    let acc = store
+        .upsert_account("att@example.vn", "pop3s", "mail.example.vn", 995)
+        .unwrap();
+
+    let raw_two_att = concat!(
+        "From: s@example.com\r\n",
+        "To: att@example.vn\r\n",
+        "Subject: Two files\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"BND\"\r\n\r\n",
+        "--BND\r\nContent-Type: text/plain\r\n\r\nBody\r\n",
+        "--BND\r\nContent-Type: text/plain; name=\"a.txt\"\r\nContent-Disposition: attachment; filename=\"a.txt\"\r\n\r\nA\r\n",
+        "--BND\r\nContent-Type: text/plain; name=\"b.txt\"\r\nContent-Disposition: attachment; filename=\"b.txt\"\r\n\r\nB\r\n",
+        "--BND--\r\n"
+    );
+    let msg = store
+        .save_raw_message(&acc.id, "u-att", raw_two_att.as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg.attachment_count, 2);
+    let listed = store.list_messages(&MessageFilter::default()).unwrap();
+    assert_eq!(listed[0].attachment_count, 2);
+
+    let lbl = store.create_label("Important", "#ff0000").unwrap();
+    store.add_label_to_message(&msg.id, &lbl.id).unwrap();
+    assert_eq!(store.list_labels_with_counts(Some(&acc.id)).unwrap()[0].message_count, 1);
+
+    store.move_to_folder(&msg.id, snapmail_core::FOLDER_TRASH).unwrap();
+    assert_eq!(store.list_labels_with_counts(Some(&acc.id)).unwrap()[0].message_count, 0);
+    assert_eq!(store.list_labels_with_counts(None).unwrap()[0].message_count, 0);
+
+    let custom = store.create_folder("Projects").unwrap();
+    assert!(store.rename_folder(&custom.id, "Inbox").is_err());
+    assert!(store.rename_folder(&custom.id, "Trash").is_err());
+    assert!(store.rename_folder(&custom.id, "Clients").is_ok());
+}
+
+#[test]
+fn fts5_search_honors_limit_offset_and_hydrate_labels_chunks_over_500() {
+    let (_dir, store) = open_temp_store();
+    let acc = store
+        .upsert_account("fts@example.vn", "pop3s", "mail.example.vn", 995)
+        .unwrap();
+    let lbl = store.create_label("Batch", "#00aa00").unwrap();
+
+    for i in 0..520 {
+        let raw = format!(
+            "From: sender{i}@example.com\r\nTo: fts@example.vn\r\nSubject: Report {i}\r\nDate: Thu, 10 Dec 2026 10:{:02}:00 +0000\r\n\r\nQuarterly needle_{i}\r\n",
+            i % 60
+        );
+        let msg = store
+            .save_raw_message(&acc.id, &format!("u-{i}"), raw.as_bytes())
+            .unwrap()
+            .unwrap();
+        if i % 100 == 0 {
+            store.add_label_to_message(&msg.id, &lbl.id).unwrap();
+        }
+    }
+
+    let page = store
+        .search_messages_with_filter(
+            &MessageFilter {
+                account_id: Some(acc.id.clone()),
+                limit: Some(5),
+                offset: Some(10),
+                ..Default::default()
+            },
+            "Quarterly",
+        )
+        .unwrap();
+    assert_eq!(page.len(), 5);
+
+    let all = store
+        .list_messages(&MessageFilter {
+            account_id: Some(acc.id),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all.len(), 520);
+    let labeled_count = all.iter().filter(|h| h.label_ids.contains(&lbl.id)).count();
+    assert_eq!(labeled_count, 6);
+}
+
+#[test]
+fn blob_store_rejects_traversal_and_absolute_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let blobs = snapmail_storage::BlobStore::new(dir.path().join("blobs")).unwrap();
+    let (_sha, rel) = blobs.write_raw(b"hello").unwrap();
+    assert_eq!(blobs.read_raw(&rel).unwrap(), b"hello");
+    assert!(blobs.read_raw(std::path::Path::new("../outside.txt")).is_err());
+    let abs = dir.path().join("abs.txt");
+    assert!(blobs.read_raw(&abs).is_err());
+}
+
+#[test]
+fn startup_snapshot_reads_settings_and_active_account() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("snapmail.db");
+    let blobs_root = dir.path().join("blobs");
+    assert!(MailStore::read_startup_snapshot(&db_path).is_none());
+
+    let store = MailStore::open(&db_path, &blobs_root).unwrap();
+    let acc = store
+        .upsert_account("snap@example.vn", "pop3s", "mail.example.vn", 995)
+        .unwrap();
+    store.set_app_setting("theme", "dark").unwrap();
+    store.set_app_setting("active_account_id", &acc.id).unwrap();
+    drop(store);
+
+    let snap = MailStore::read_startup_snapshot(&db_path).expect("snapshot");
+    assert_eq!(snap.app_settings.get("theme").map(String::as_str), Some("dark"));
+    assert_eq!(
+        snap.active_account.as_ref().map(|a| a.email.as_str()),
+        Some("snap@example.vn")
+    );
+}
+
+#[test]
+fn signatures_crud_and_single_default_per_account() {
+    let (_dir, store) = open_temp_store();
+    let acc = store
+        .upsert_account("sig@example.vn", "pop3s", "mail.example.vn", 995)
+        .unwrap();
+
+    let s1 = store
+        .upsert_signature(&snapmail_core::EmailSignature {
+            id: String::new(),
+            account_id: acc.id.clone(),
+            name: "Work".into(),
+            body: "-- \nWork Sig".into(),
+            is_default: true,
+            include_on_new: true,
+            include_on_reply: true,
+            updated_at: 0,
+        })
+        .unwrap();
+    assert!(!s1.id.is_empty());
+    assert!(s1.is_default);
+
+    let s2 = store
+        .upsert_signature(&snapmail_core::EmailSignature {
+            id: String::new(),
+            account_id: acc.id.clone(),
+            name: "Personal".into(),
+            body: "-- \nPersonal Sig".into(),
+            is_default: true,
+            include_on_new: true,
+            include_on_reply: false,
+            updated_at: 0,
+        })
+        .unwrap();
+    let list = store.list_signatures(Some(&acc.id)).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list.iter().filter(|s| s.is_default).count(), 1);
+    assert!(list.iter().find(|s| s.id == s2.id).unwrap().is_default);
+    assert!(!list.iter().find(|s| s.id == s1.id).unwrap().is_default);
+
+    store.delete_signature(&s1.id).unwrap();
+    assert_eq!(store.list_signatures(Some(&acc.id)).unwrap().len(), 1);
+}
+
+#[test]
+fn contacts_crud_search_touch_and_harvest() {
+    let (_dir, store) = open_temp_store();
+    let acc = store
+        .upsert_account("contacts@example.vn", "pop3s", "mail.example.vn", 995)
+        .unwrap();
+
+    let c1 = store
+        .upsert_contact(&snapmail_core::Contact {
+            id: String::new(),
+            name: "Alice Edited".into(),
+            email: "Alice@Example.com".into(),
+            company: "Acme Corp".into(),
+            notes: "VIP".into(),
+            is_favorite: true,
+            use_count: 0,
+            last_used_ts: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    // Case-insensitive search
+    assert_eq!(store.list_contacts(Some("acme")).unwrap().len(), 1);
+    assert_eq!(store.list_contacts(Some("alice@example")).unwrap().len(), 1);
+
+    // touch_or_insert_contact preserves user-edited name and bumps usage when requested
+    store
+        .touch_or_insert_contact("Different Name", "alice@example.com", true)
+        .unwrap();
+    let after_touch = store.list_contacts(None).unwrap();
+    assert_eq!(after_touch.len(), 1);
+    assert_eq!(after_touch[0].name, "Alice Edited");
+    assert_eq!(after_touch[0].use_count, 1);
+
+    // Harvest from messages
+    let raw = concat!(
+        "From: \"Bob, Jr.\" <bob@example.com>\r\n",
+        "To: alice@example.com, carol@example.com\r\n",
+        "Cc: dave@example.com\r\n",
+        "Subject: Harvest\r\n\r\nHi\r\n"
+    );
+    store
+        .save_raw_message(&acc.id, "u-harv", raw.as_bytes())
+        .unwrap();
+    let harvested = store.harvest_contacts_from_messages(Some(&acc.id)).unwrap();
+    assert_eq!(harvested, 3); // bob, carol, dave (alice already exists)
+
+    let all = store.list_contacts(None).unwrap();
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[0].id, c1.id); // favorite first
+
+    store.delete_contact(&c1.id).unwrap();
+    assert_eq!(store.list_contacts(None).unwrap().len(), 3);
 }

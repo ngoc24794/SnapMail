@@ -169,17 +169,60 @@ impl MailStore {
         Ok(())
     }
 
-    pub fn apply_rules_to_message(&self, message_id: &str) -> Result<bool, MailError> {
-        let Some(mut header) = self.get_message_header(message_id)? else {
-            return Ok(false);
-        };
+    pub fn reorder_rules(&self, ordered_ids: &[String]) -> Result<(), MailError> {
+        let tx = self.conn().unchecked_transaction().map_err(map_sqlite_err)?;
+        let mut existing_ids = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT id FROM mail_rules ORDER BY priority ASC, id ASC")
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                existing_ids.push(row.map_err(map_sqlite_err)?);
+            }
+        }
 
-        let rules = self.list_rules()?;
-        let valid_labels: HashSet<String> = self
-            .list_labels_with_counts(None)?
-            .into_iter()
-            .map(|l| l.id)
-            .collect();
+        let mut seen = HashSet::new();
+        let mut final_order = Vec::with_capacity(existing_ids.len());
+        for id in ordered_ids {
+            if existing_ids.iter().any(|e| e == id) && seen.insert(id.clone()) {
+                final_order.push(id.clone());
+            }
+        }
+        for id in existing_ids {
+            if seen.insert(id.clone()) {
+                final_order.push(id);
+            }
+        }
+
+        for (idx, id) in final_order.iter().enumerate() {
+            let priority = ((idx + 1) * 10) as i32;
+            tx.execute(
+                "UPDATE mail_rules SET priority = ?1 WHERE id = ?2",
+                params![priority, id],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    fn load_valid_rule_targets(&self) -> Result<(HashSet<String>, HashSet<String>), MailError> {
+        let mut valid_labels = HashSet::new();
+        {
+            let mut lstmt = self
+                .conn()
+                .prepare("SELECT id FROM labels")
+                .map_err(map_sqlite_err)?;
+            let lrows = lstmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(map_sqlite_err)?;
+            for l in lrows {
+                valid_labels.insert(l.map_err(map_sqlite_err)?);
+            }
+        }
         let mut valid_folders: HashSet<String> =
             SYSTEM_FOLDERS.iter().map(|s| s.to_string()).collect();
         {
@@ -194,10 +237,19 @@ impl MailStore {
                 valid_folders.insert(f.map_err(map_sqlite_err)?);
             }
         }
+        Ok((valid_labels, valid_folders))
+    }
 
+    fn apply_preloaded_rules_to_header(
+        &self,
+        header: &mut MessageHeader,
+        enabled_rules: &[MailRule],
+        valid_labels: &HashSet<String>,
+        valid_folders: &HashSet<String>,
+    ) -> Result<bool, MailError> {
         let mut modified = false;
-        for rule in rules.into_iter().filter(|r| r.enabled) {
-            if !evaluate_rule(&rule, &header) {
+        for rule in enabled_rules {
+            if !evaluate_rule(rule, header) {
                 continue;
             }
 
@@ -234,31 +286,67 @@ impl MailStore {
                 break;
             }
         }
-
         Ok(modified)
     }
 
-    pub fn run_rules_on_folder(&self, folder: &str) -> Result<usize, MailError> {
-        let mut stmt = self
-            .conn()
-            .prepare("SELECT id FROM messages WHERE folder = ?1 ORDER BY date_ts DESC, rowid DESC")
-            .map_err(map_sqlite_err)?;
-        let rows = stmt
-            .query_map(params![folder], |row| row.get::<_, String>(0))
-            .map_err(map_sqlite_err)?;
+    pub fn apply_rules_to_message(&self, message_id: &str) -> Result<bool, MailError> {
+        let Some(mut header) = self.get_message_header(message_id)? else {
+            return Ok(false);
+        };
 
-        let mut ids = Vec::new();
-        for row in rows {
-            ids.push(row.map_err(map_sqlite_err)?);
+        let enabled_rules: Vec<MailRule> = self
+            .list_rules()?
+            .into_iter()
+            .filter(|r| r.enabled)
+            .collect();
+        if enabled_rules.is_empty() {
+            return Ok(false);
         }
-        drop(stmt);
 
+        let (valid_labels, valid_folders) = self.load_valid_rule_targets()?;
+        self.apply_preloaded_rules_to_header(&mut header, &enabled_rules, &valid_labels, &valid_folders)
+    }
+
+    pub fn run_rules_on_folder(&self, account_id: &str, folder: &str) -> Result<usize, MailError> {
+        let enabled_rules: Vec<MailRule> = self
+            .list_rules()?
+            .into_iter()
+            .filter(|r| r.enabled)
+            .collect();
+        if enabled_rules.is_empty() {
+            return Ok(0);
+        }
+        let (valid_labels, valid_folders) = self.load_valid_rule_targets()?;
+
+        let mut headers = Vec::new();
+        {
+            let mut stmt = self
+                .conn()
+                .prepare(
+                    "SELECT id, account_id, remote_uid, subject, sender, date_ts, snippet, is_read, has_attachments,
+                            message_id_header, in_reply_to, references_header, folder, is_starred, to_addr, cc_addr, attachment_count
+                     FROM messages
+                     WHERE account_id = ?1 AND folder = ?2
+                     ORDER BY date_ts DESC, rowid DESC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![account_id, folder], crate::store::row_to_header)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                headers.push(row.map_err(map_sqlite_err)?);
+            }
+        }
+        self.hydrate_message_labels(&mut headers)?;
+
+        let tx = self.conn().unchecked_transaction().map_err(map_sqlite_err)?;
         let mut modified_count = 0usize;
-        for id in ids {
-            if self.apply_rules_to_message(&id)? {
+        for header in &mut headers {
+            if self.apply_preloaded_rules_to_header(header, &enabled_rules, &valid_labels, &valid_folders)? {
                 modified_count += 1;
             }
         }
+        tx.commit().map_err(map_sqlite_err)?;
         Ok(modified_count)
     }
 
@@ -267,7 +355,7 @@ impl MailStore {
             .conn()
             .query_row(
                 "SELECT id, account_id, remote_uid, subject, sender, date_ts, snippet, is_read, has_attachments,
-                        message_id_header, in_reply_to, references_header, folder, is_starred, to_addr, cc_addr
+                        message_id_header, in_reply_to, references_header, folder, is_starred, to_addr, cc_addr, attachment_count
                  FROM messages WHERE id = ?1",
                 params![message_id],
                 crate::store::row_to_header,
