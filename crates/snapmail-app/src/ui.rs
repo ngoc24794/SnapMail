@@ -4511,32 +4511,76 @@ fn format_full_date(ts: i64, lang: Lang) -> String {
         .unwrap_or_else(|| "Unknown date".to_string())
 }
 
-fn render_paragraph_block(ui: &mut Ui<'_>, para: &RichParagraph, width: f32) {
-    ui.container(Style::column().w(width).gap(3.0))
-        .children(|ui| {
-            for line in &para.lines {
-                if line.spans.is_empty() && !line.is_bullet {
+fn push_rich_spans(
+    rt: &mut cpui::RichTextUi<'_, '_, String>,
+    spans: &[RichSpan],
+    is_bullet: bool,
+) {
+    if is_bullet {
+        rt.text("  • ");
+    }
+    for span in spans {
+        if let Some(ref url) = span.link {
+            rt.link(&span.text, url.clone());
+        } else if span.bold && span.italic {
+            rt.bold(&span.text).italic();
+        } else if span.bold {
+            rt.bold(&span.text);
+        } else if span.italic {
+            rt.italic(&span.text);
+        } else {
+            rt.text(&span.text);
+        }
+    }
+}
+
+fn render_paragraphs_as_rich_text(
+    ui: &mut Ui<'_>,
+    paragraphs: &[&RichParagraph],
+    width: f32,
+    text_size: f32,
+    line_height: f32,
+) {
+    let has_content = paragraphs.iter().any(|p| {
+        p.lines
+            .iter()
+            .any(|l| !l.spans.is_empty() || l.is_bullet)
+    });
+    if !has_content {
+        return;
+    }
+    let clicked = ui
+        .rich_text(|rt| {
+            let mut first_para = true;
+            for para in paragraphs {
+                let non_empty: Vec<_> = para
+                    .lines
+                    .iter()
+                    .filter(|l| !l.spans.is_empty() || l.is_bullet)
+                    .collect();
+                if non_empty.is_empty() {
                     continue;
                 }
-                let left_pad = if line.is_bullet { 14.0 } else { 0.0 };
-                let text_w = (width - left_pad).max(80.0);
-                let clicked = ui
-                    .container(Style::row().w(width).pl(left_pad))
-                    .children(|ui| {
-                        render_rich_spans(
-                            ui,
-                            &line.spans,
-                            line.is_bullet,
-                            text_w,
-                            BODY_MD,
-                            20.0,
-                        )
-                    });
-                if let Some(target_url) = clicked {
-                    open_external_url(&target_url);
+                if !first_para {
+                    rt.text("\n\n");
+                }
+                first_para = false;
+                for (idx, line) in non_empty.iter().enumerate() {
+                    if idx > 0 {
+                        rt.text("\n");
+                    }
+                    push_rich_spans(rt, &line.spans, line.is_bullet);
                 }
             }
-        });
+        })
+        .w(width)
+        .text_size(text_size)
+        .line_height(line_height)
+        .selectable()
+        .clicked_key();
+    if let Some(target_url) = clicked {
+        open_external_url(&target_url);
+    }
 }
 
 fn render_quote_block(
@@ -4573,44 +4617,10 @@ fn render_quote_block(
 
             ui.container(Style::column().w(inner_w).gap(10.0))
                 .children(|ui| {
-                    for para in paragraphs {
-                        render_paragraph_block(ui, para, inner_w);
-                    }
+                    let para_refs: Vec<&RichParagraph> = paragraphs.iter().collect();
+                    render_paragraphs_as_rich_text(ui, &para_refs, inner_w, BODY_MD, 20.0);
                 });
         });
-}
-
-fn render_rich_spans(
-    ui: &mut Ui<'_>,
-    spans: &[RichSpan],
-    bullet_prefix: bool,
-    width: f32,
-    text_size: f32,
-    line_height: f32,
-) -> Option<String> {
-    ui.rich_text(|rt| {
-        if bullet_prefix {
-            rt.text("• ");
-        }
-        for span in spans {
-            if let Some(ref url) = span.link {
-                rt.link(&span.text, url.clone());
-            } else if span.bold && span.italic {
-                rt.bold(&span.text).italic();
-            } else if span.bold {
-                rt.bold(&span.text);
-            } else if span.italic {
-                rt.italic(&span.text);
-            } else {
-                rt.text(&span.text);
-            }
-        }
-    })
-    .w(width)
-    .text_size(text_size)
-    .line_height(line_height)
-    .selectable()
-    .clicked_key()
 }
 
 fn find_bitmap_for_cid(cid: &str, bitmaps: &[CachedBitmap]) -> Option<usize> {
@@ -4650,9 +4660,24 @@ fn render_table_cell_contents(
         }
     }
 
-    for line in &cell.lines {
-        if let Some(url) = render_rich_spans(ui, line, false, cell_text_w, BODY_SM, 18.0) {
-            clicked_url = Some(url);
+    let non_empty: Vec<&Vec<RichSpan>> = cell.lines.iter().filter(|l| !l.is_empty()).collect();
+    if !non_empty.is_empty() {
+        let clicked = ui
+            .rich_text(|rt| {
+                for (idx, line) in non_empty.iter().enumerate() {
+                    if idx > 0 {
+                        rt.text("\n");
+                    }
+                    push_rich_spans(rt, line, false);
+                }
+            })
+            .w(cell_text_w)
+            .text_size(BODY_SM)
+            .line_height(18.0)
+            .selectable()
+            .clicked_key();
+        if clicked.is_some() {
+            clicked_url = clicked;
         }
     }
 
@@ -5013,24 +5038,44 @@ fn render_rich_block_list(
     bitmaps: &[CachedBitmap],
     rendered_bitmap_indices: &mut HashSet<usize>,
 ) {
+    let mut pending_paras: Vec<&RichParagraph> = Vec::new();
     for block in blocks {
         match block {
-            RichBlock::Divider => {
-                ui.container(Style::row().w(content_w).py(SM))
-                    .children(|ui| {
-                        ui.separator();
-                    });
-            }
             RichBlock::Paragraph(para) => {
-                render_paragraph_block(ui, para, content_w);
+                pending_paras.push(para);
             }
-            RichBlock::Quote { depth, paragraphs } => {
-                render_quote_block(ui, *depth, paragraphs, content_w, t);
-            }
-            RichBlock::Table(table) => {
-                render_native_table(ui, table, content_w, t, bitmaps, rendered_bitmap_indices);
+            other => {
+                if !pending_paras.is_empty() {
+                    render_paragraphs_as_rich_text(ui, &pending_paras, content_w, BODY_MD, 20.0);
+                    pending_paras.clear();
+                }
+                match other {
+                    RichBlock::Divider => {
+                        ui.container(Style::row().w(content_w).py(SM))
+                            .children(|ui| {
+                                ui.separator();
+                            });
+                    }
+                    RichBlock::Quote { depth, paragraphs } => {
+                        render_quote_block(ui, *depth, paragraphs, content_w, t);
+                    }
+                    RichBlock::Table(table) => {
+                        render_native_table(
+                            ui,
+                            table,
+                            content_w,
+                            t,
+                            bitmaps,
+                            rendered_bitmap_indices,
+                        );
+                    }
+                    RichBlock::Paragraph(_) => unreachable!(),
+                }
             }
         }
+    }
+    if !pending_paras.is_empty() {
+        render_paragraphs_as_rich_text(ui, &pending_paras, content_w, BODY_MD, 20.0);
     }
 }
 
