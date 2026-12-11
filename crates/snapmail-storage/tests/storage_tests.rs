@@ -482,12 +482,14 @@ async fn mail_rules_engine_matching_priority_sync_and_run_on_inbox() {
                 sender_list: vec!["ketoan@huongvietgroup.com".to_string()],
                 subject_contains: Some("hóa đơn".to_string()),
                 has_attachments: Some(false),
+                ..Default::default()
             },
             actions: RuleActions {
                 move_to_folder: Some(finance_folder.id.clone()),
                 apply_label_ids: vec![vip_label.id.clone()],
                 mark_read: false,
                 star: true,
+                ..Default::default()
             },
             stop_processing: true,
         })
@@ -506,12 +508,14 @@ async fn mail_rules_engine_matching_priority_sync_and_run_on_inbox() {
                 sender_list: vec!["@huongvietgroup.com".to_string()],
                 subject_contains: None,
                 has_attachments: None,
+                ..Default::default()
             },
             actions: RuleActions {
                 move_to_folder: Some(FOLDER_ARCHIVE.to_string()),
                 apply_label_ids: vec![],
                 mark_read: true,
                 star: false,
+                ..Default::default()
             },
             stop_processing: false,
         })
@@ -561,12 +565,14 @@ async fn mail_rules_engine_matching_priority_sync_and_run_on_inbox() {
                 sender_list: vec!["@partner.vn".to_string()],
                 subject_contains: Some("Bao gia".to_string()),
                 has_attachments: None,
+                ..Default::default()
             },
             actions: RuleActions {
                 move_to_folder: None,
                 apply_label_ids: vec![],
                 mark_read: true,
                 star: true,
+                ..Default::default()
             },
             stop_processing: false,
         })
@@ -1253,4 +1259,215 @@ fn rich_two_column_signature_round_trip() {
     let list = store.list_signatures(Some(&acc.id)).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0], fetched);
+}
+
+#[test]
+fn gmail_rules_criteria_actions_preview_single_run_and_backward_compat() {
+    use snapmail_storage::rules::{evaluate_rule, evaluate_rule_with_size};
+
+    // 1. Backward compatibility: legacy JSON without new fields deserializes cleanly
+    let legacy_cond_json = r#"{"sender_list":["alice@example.com"],"subject_contains":"Invoice","has_attachments":true}"#;
+    let legacy_cond: RuleConditions = serde_json::from_str(legacy_cond_json).unwrap();
+    assert_eq!(legacy_cond.sender_list, vec!["alice@example.com"]);
+    assert!(legacy_cond.to_recipients.is_empty());
+    assert!(legacy_cond.has_words.is_empty());
+    assert!(legacy_cond.doesnt_have.is_empty());
+    assert_eq!(legacy_cond.larger_than_kb, None);
+    assert_eq!(legacy_cond.smaller_than_kb, None);
+
+    let legacy_act_json = r#"{"move_to_folder":"archive","apply_label_ids":["l1"],"mark_read":true,"star":false}"#;
+    let legacy_act: RuleActions = serde_json::from_str(legacy_act_json).unwrap();
+    assert_eq!(legacy_act.move_to_folder.as_deref(), Some("archive"));
+    assert!(!legacy_act.skip_inbox);
+    assert!(!legacy_act.move_to_trash);
+
+    // 2. Empty rule never matches
+    let empty_rule = MailRule {
+        id: "r-empty".into(),
+        name: "Empty".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: RuleMatchMode::Any,
+        conditions: RuleConditions::default(),
+        actions: RuleActions::default(),
+        stop_processing: false,
+    };
+    let sample_header = snapmail_core::MessageHeader {
+        id: "m1".into(),
+        account_id: "a1".into(),
+        remote_uid: "u1".into(),
+        subject: "Monthly Invoice".into(),
+        from_addr: "Billing <billing@vendor.com>".into(),
+        to_addr: "Me <me@company.vn>".into(),
+        cc_addr: Some("Finance <finance@corp.org>, boss@corp.org".into()),
+        date_ts: 1000,
+        snippet: "Please find attached the quarterly report.".into(),
+        is_read: false,
+        has_attachments: false,
+        attachment_count: 0,
+        message_id_header: None,
+        in_reply_to: None,
+        references_header: None,
+        folder: FOLDER_INBOX.into(),
+        is_starred: false,
+        label_ids: vec![],
+    };
+    assert!(!evaluate_rule(&empty_rule, &sample_header));
+
+    // 3. to_recipients (To & Cc + @domain)
+    let to_rule = MailRule {
+        conditions: RuleConditions {
+            to_recipients: vec!["@corp.org".into()],
+            ..Default::default()
+        },
+        ..empty_rule.clone()
+    };
+    assert!(evaluate_rule(&to_rule, &sample_header));
+
+    // 4. has_words + doesnt_have strict exclusion even in MatchMode::Any
+    let words_and_excl = MailRule {
+        match_mode: RuleMatchMode::Any,
+        conditions: RuleConditions {
+            has_words: vec!["quarterly".into()],
+            doesnt_have: vec!["invoice".into()],
+            ..Default::default()
+        },
+        ..empty_rule.clone()
+    };
+    assert!(!evaluate_rule(&words_and_excl, &sample_header));
+
+    let words_all_match = MailRule {
+        match_mode: RuleMatchMode::All,
+        conditions: RuleConditions {
+            has_words: vec!["quarterly".into(), "billing".into()],
+            doesnt_have: vec!["spam".into()],
+            ..Default::default()
+        },
+        ..empty_rule.clone()
+    };
+    assert!(evaluate_rule(&words_all_match, &sample_header));
+
+    // 5. larger_than_kb / smaller_than_kb
+    let size_rule = MailRule {
+        match_mode: RuleMatchMode::All,
+        conditions: RuleConditions {
+            larger_than_kb: Some(2),
+            smaller_than_kb: Some(5),
+            ..Default::default()
+        },
+        ..empty_rule.clone()
+    };
+    assert!(!evaluate_rule_with_size(&size_rule, &sample_header, None));
+    assert!(!evaluate_rule_with_size(&size_rule, &sample_header, Some(1500)));
+    assert!(evaluate_rule_with_size(&size_rule, &sample_header, Some(3072)));
+    assert!(!evaluate_rule_with_size(&size_rule, &sample_header, Some(6000)));
+
+    // 6. Store integration: preview_rule_matches, skip_inbox, move_to_trash, precedence, run_single_rule
+    let (_dir, store) = open_temp_store();
+    let acc = store
+        .upsert_account("gmailrules@example.vn", "pop3s", "mail.example.vn", 995)
+        .unwrap();
+    let custom_folder = store.create_folder("Newsletters").unwrap();
+
+    let raw_promo = b"From: Promo <offers@shop.com>\r\nTo: Me <gmailrules@example.vn>\r\nSubject: Big Sale 50% Off\r\n\r\nUnsubscribe anytime.\r\n";
+    let raw_newsletter = b"From: Digest <news@tech.io>\r\nTo: Me <gmailrules@example.vn>\r\nCc: Team <team@company.vn>\r\nSubject: Weekly Rust Digest\r\n\r\nHere are the top crates.\r\n";
+    let raw_big = format!(
+        "From: Heavy <big@files.net>\r\nTo: Me <gmailrules@example.vn>\r\nSubject: Large Payload\r\n\r\n{}\r\n",
+        "X".repeat(4096)
+    );
+    let raw_trash = b"From: Digest <news@tech.io>\r\nTo: Me <gmailrules@example.vn>\r\nSubject: Old Digest in Trash\r\n\r\nAlready trashed.\r\n";
+
+    let m_promo = store.save_raw_message(&acc.id, "uid-promo", raw_promo).unwrap().unwrap();
+    let m_news = store.save_raw_message(&acc.id, "uid-news", raw_newsletter).unwrap().unwrap();
+    let m_big = store.save_raw_message(&acc.id, "uid-big", raw_big.as_bytes()).unwrap().unwrap();
+    let m_trash = store.save_raw_message(&acc.id, "uid-trash", raw_trash).unwrap().unwrap();
+    store.move_to_folder(&m_trash.id, FOLDER_TRASH).unwrap();
+
+    // Preview unsaved rule (excludes Trash, does not mutate DB)
+    let preview_rule = MailRule {
+        id: String::new(),
+        name: "Company CC Digest".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: RuleMatchMode::All,
+        conditions: RuleConditions {
+            to_recipients: vec!["@company.vn".into()],
+            has_words: vec!["rust".into()],
+            ..Default::default()
+        },
+        actions: RuleActions {
+            skip_inbox: true,
+            mark_read: true,
+            ..Default::default()
+        },
+        stop_processing: false,
+    };
+    let (total_count, samples) = store.preview_rule_matches(&acc.id, &preview_rule, 5).unwrap();
+    assert_eq!(total_count, 1);
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].id, m_news.id);
+    // DB remains unchanged after preview
+    let news_before = store.get_message_header(&m_news.id).unwrap().unwrap();
+    assert_eq!(news_before.folder, FOLDER_INBOX);
+    assert!(!news_before.is_read);
+
+    // Save 3 rules and run only one via run_single_rule
+    let r_skip = store.save_rule(&preview_rule).unwrap();
+    let r_trash_precedence = store
+        .save_rule(&MailRule {
+            id: String::new(),
+            name: "Trash promos".into(),
+            enabled: true,
+            priority: 20,
+            match_mode: RuleMatchMode::Any,
+            conditions: RuleConditions {
+                sender_list: vec!["offers@shop.com".into()],
+                ..Default::default()
+            },
+            actions: RuleActions {
+                move_to_folder: Some(custom_folder.id.clone()),
+                skip_inbox: true,
+                move_to_trash: true, // precedence: Trash wins over move_to_folder & skip_inbox
+                ..Default::default()
+            },
+            stop_processing: false,
+        })
+        .unwrap();
+    let r_big = store
+        .save_rule(&MailRule {
+            id: String::new(),
+            name: "Large mail".into(),
+            enabled: true,
+            priority: 30,
+            match_mode: RuleMatchMode::All,
+            conditions: RuleConditions {
+                larger_than_kb: Some(3),
+                ..Default::default()
+            },
+            actions: RuleActions {
+                star: true,
+                ..Default::default()
+            },
+            stop_processing: false,
+        })
+        .unwrap();
+
+    // Run only r_skip -> only m_news moves to Archive and is marked read
+    let modified_skip = store.run_single_rule(&acc.id, &r_skip.id).unwrap();
+    assert_eq!(modified_skip, 1);
+    let news_after = store.get_message_header(&m_news.id).unwrap().unwrap();
+    assert_eq!(news_after.folder, snapmail_core::FOLDER_ARCHIVE);
+    assert!(news_after.is_read);
+    assert_eq!(store.get_message_header(&m_promo.id).unwrap().unwrap().folder, FOLDER_INBOX);
+    assert!(!store.get_message_header(&m_big.id).unwrap().unwrap().is_starred);
+
+    // Run r_trash_precedence -> m_promo moves to Trash (not custom_folder/archive)
+    let modified_trash = store.run_single_rule(&acc.id, &r_trash_precedence.id).unwrap();
+    assert_eq!(modified_trash, 1);
+    assert_eq!(store.get_message_header(&m_promo.id).unwrap().unwrap().folder, FOLDER_TRASH);
+
+    // Run r_big -> m_big (> 3KB) is starred
+    let modified_big = store.run_single_rule(&acc.id, &r_big.id).unwrap();
+    assert_eq!(modified_big, 1);
+    assert!(store.get_message_header(&m_big.id).unwrap().unwrap().is_starred);
 }

@@ -118,6 +118,11 @@ pub struct RuleConditions {
     pub sender_list: Vec<String>,
     pub subject_contains: Option<String>,
     pub has_attachments: Option<bool>,
+    pub to_recipients: Vec<String>,
+    pub has_words: Vec<String>,
+    pub doesnt_have: Vec<String>,
+    pub larger_than_kb: Option<u64>,
+    pub smaller_than_kb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +132,8 @@ pub struct RuleActions {
     pub apply_label_ids: Vec<String>,
     pub mark_read: bool,
     pub star: bool,
+    pub skip_inbox: bool,
+    pub move_to_trash: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

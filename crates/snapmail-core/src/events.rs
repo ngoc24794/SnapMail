@@ -74,6 +74,10 @@ pub enum AppCommand {
     DeleteRule(String),
     ReorderRules(Vec<String>),
     RunRulesOnFolder(String),
+    PreviewRuleMatches(MailRule),
+    RunSingleRule {
+        rule_id: String,
+    },
     LoadSignatures,
     SaveSignature(EmailSignature),
     DeleteSignature(String),
@@ -122,6 +126,10 @@ pub enum AppEvent {
     RulesRunFinished {
         folder: String,
         modified_count: usize,
+    },
+    RuleMatchesPreview {
+        total_count: usize,
+        samples: Vec<MessageHeader>,
     },
     SignaturesLoaded(Vec<EmailSignature>),
     SignatureSaved(EmailSignature),

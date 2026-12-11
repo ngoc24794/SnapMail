@@ -752,6 +752,41 @@ async fn run_worker(
                 }
                 Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
             },
+            AppCommand::PreviewRuleMatches(rule) => {
+                match store.preview_rule_matches(&active_account.id, &rule, 5) {
+                    Ok((total_count, samples)) => emit(
+                        &event_tx,
+                        &waker,
+                        AppEvent::RuleMatchesPreview {
+                            total_count,
+                            samples,
+                        },
+                    ),
+                    Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
+                }
+            }
+            AppCommand::RunSingleRule { rule_id } => {
+                match store.run_single_rule(&active_account.id, &rule_id) {
+                    Ok(modified_count) => {
+                        emit(
+                            &event_tx,
+                            &waker,
+                            AppEvent::RulesRunFinished {
+                                folder: "all".to_string(),
+                                modified_count,
+                            },
+                        );
+                        emit_messages_and_counts(
+                            &store,
+                            &event_tx,
+                            &waker,
+                            &current_filter,
+                            &active_account.id,
+                        );
+                    }
+                    Err(e) => emit(&event_tx, &waker, AppEvent::Error(e.to_string())),
+                }
+            }
             AppCommand::SaveAttachment {
                 message_id,
                 attachment_index,

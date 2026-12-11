@@ -64,6 +64,11 @@ impl BlobStore {
         Ok(fs::read(canon_target)?)
     }
 
+    pub fn size_bytes(&self, path: &Path) -> Option<u64> {
+        let target = self.resolve_safe_path(path).ok()?;
+        fs::metadata(target).ok().map(|m| m.len())
+    }
+
     pub fn delete_if_exists(&self, path: &Path) -> Result<(), MailError> {
         let target = self.resolve_safe_path(path)?;
         if !target.exists() {
