@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "snapmail-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "cpui",
@@ -3528,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "snapmail-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "cuid2",
@@ -3538,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "snapmail-mime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ammonia",
  "html2text",
@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "snapmail-pop3"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "native-tls",
@@ -3563,7 +3563,7 @@ dependencies = [
 
 [[package]]
 name = "snapmail-smtp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3579,7 +3579,7 @@ dependencies = [
 
 [[package]]
 name = "snapmail-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
