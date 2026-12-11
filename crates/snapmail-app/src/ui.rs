@@ -2357,9 +2357,13 @@ impl SnapMailApp {
                                                                         .gap(XS)
                                                                         .children(|ui| {
                                                                             if msg.is_starred {
-                                                                                ui.icon(IconName::Star)
-                                                                                    .size(12)
-                                                                                    .text_color(Color::hex(0xF59E0B));
+                                                                                if let Some(star_bmp) = self.icons.starred.as_ref() {
+                                                                                    ui.image(star_bmp).size(13.0, 13.0).alt("Starred");
+                                                                                } else {
+                                                                                    ui.icon(IconName::Star)
+                                                                                        .size(12)
+                                                                                        .text_color(Color::hex(0xF59E0B));
+                                                                                }
                                                                             }
 
                                                                             ui.text(format_short_date(
@@ -3118,13 +3122,21 @@ impl SnapMailApp {
                                                         Lang::En => "To:",
                                                         Lang::Vi => "Đến:",
                                                     };
-                                                    ui.text(format!(
-                                                        "{to_prefix} {}",
-                                                        detail.header.to_addr.trim()
-                                                    ))
-                                                    .text_size(12.0)
-                                                    .text_color(t.on_surface_muted)
-                                                    .selectable();
+                                                    let addr_color = if t.is_dark {
+                                                        Color::hex(0xE2E8F0)
+                                                    } else {
+                                                        t.on_surface
+                                                    };
+                                                    ui.row().items_center().gap(4.0).children(|ui| {
+                                                        ui.text(to_prefix)
+                                                            .text_size(12.0)
+                                                            .text_color(t.on_surface_muted);
+                                                        ui.text(detail.header.to_addr.trim())
+                                                            .text_size(12.0)
+                                                            .font_medium()
+                                                            .text_color(addr_color)
+                                                            .selectable();
+                                                    });
                                                 }
                                             });
                                         });
